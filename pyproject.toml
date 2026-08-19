@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdx-profiling"
+version = "1.0.0"
+description = "Paradox (EU5) script profiler analyzer"
+requires-python = ">=3.10"
+
+[project.scripts]
+pdx-profiling = "pdx_profiling.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pdx_profiling*"]
