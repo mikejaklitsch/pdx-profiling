@@ -10,7 +10,19 @@ pdx-profiling                       # newest dump in the log dir
 pdx-profiling list                  # what dumps exist
 pdx-profiling -m "GDP and Wages"    # only one mod's locations
 pdx-profiling compare old.csv new.csv
+pdx-profiling compare profiling_roots.1 profiling_roots   # last run vs this one
 ```
+
+## Dump history
+
+The game overwrites `profiling_roots.csv` every time you dump, so a run is
+gone the moment you take the next one. Every invocation copies the live file
+to `profiling_roots.1.csv` first, shifting older copies down to `.5` and
+dropping anything past that. Run the tool once after each dump and the
+previous five are always there to compare against.
+
+The game also writes a smaller `profiling.csv` holding a fraction of the
+rows; nothing reads it, so rotation deletes it.
 
 ## Reading the report
 
@@ -40,8 +52,32 @@ the scripted effect it sits in, with the mix of work inside each.
 Two labels need explaining. **effect dispatch** is the engine entering a
 scripted effect and stepping through its block structure, rather than any one
 statement in it; a system that is mostly dispatch is being called too often,
-not doing anything expensive. **other** is a line no rule matched, and it
-should stay near zero; if it grows, a rule is missing.
+not doing anything expensive. The work breakdown prints the dispatch cost per
+invocation in microseconds next to the percentage, and a header line gives
+the mean call overhead across the whole dump (typically ~0.2 us per call).
+**other** is a line no rule matched, and it should stay near zero; if it
+grows, a rule is missing.
+
+**runs and us/run in TIME BY SYSTEM.** Each definition's invocation count
+comes from the Call Count on its definition line in the dump, not from
+summing body rows. `us/run` is the definition's self time divided by that
+invocation count, so it answers "how much script time does one call to this
+effect cost, including everything inside it?"
+
+**ms/mo (milliseconds per month).** The month count comes from the vanilla
+`earthquake_location_pulse` on_action in `common/on_action/location_pulses.txt`,
+which the engine fires once per game month in every run. The tool finds its
+line in the copy the game ran: a deployed mod's copy first, then vanilla under
+`PDX_GAME_ROOT`. `--months-from FILE:LINE` names another once-a-month line.
+Tables then show self time for one game month, so dumps of different lengths
+compare directly.
+
+**Line-drift warnings.** The game records line numbers at load time, but the
+file on disk may have changed since. When the tool detects rows whose kind
+(trigger, effect, script_value) lands on a blank or comment-only line in the
+current file, it prints a warning naming the file and the number of
+mismatches. Per-definition `runs` and `us/run` values from drifted files are
+marked with `*` to flag them as unreliable. File-level totals are unaffected.
 
 Vanilla is never labelled, because the game ships its script inside archives
 and there is no line on disk to read. Note also that ownership comes from what
@@ -69,10 +105,18 @@ beats a confident one that is wrong.
 
 ## Comparing two dumps
 
-`compare` diffs self time per location and ranks what got worse and what got
-better. It is only meaningful if both dumps cover the same amount of game time
-from the same save; otherwise the totals move for reasons unrelated to your
-change. The report says so every time, because it is easy to forget.
+`compare` ranks what got worse and what got better in three views:
+
+- **By file** and **by line**, in self ms per game month. These are the main
+  numbers. Dumps of different lengths compare correctly, and a line that ran
+  in one dump only still shows.
+- **Per call**, in us/call, for lines that ran at least `--min-calls` times
+  (default 100) in both dumps. A rare event has a noisy per-call cost, so the
+  floor keeps one-off calls out of this list.
+
+When a dump has no month count, the per-month views are skipped and the
+report says which dump is missing it. The same save and the same game dates
+still give the cleanest comparison.
 
 ## Options
 
@@ -83,10 +127,13 @@ change. The report says so every time, because it is easy to forget.
 | `--mods-only` / `--vanilla-only` | Split mod work from vanilla work |
 | `-f, --file-filter SUBSTR` | Only paths containing SUBSTR |
 | `--spike SECONDS` | Slowest-single-call threshold (default 0.01) |
-| `--min-delta SECONDS` | `compare`: ignore changes below this (default 0.005) |
+| `--min-delta US` | `compare`: ignore per-call changes below this many us/call (default 0.01) |
+| `--min-calls N` | `compare`: per-call lists skip lines with fewer than N calls in a dump (default 100) |
+| `--min-ms MS` | `compare`: ignore per-month changes below this many ms (default 0.01) |
 | `--refresh` | Rebuild the mod ownership index |
 | `--no-owners` | Skip attribution |
 | `--no-source` | Skip reading mod script off disk, dropping the work and system breakdowns |
+| `--months-from FILE:LINE` | A line that runs once per game month; its Call Count gives the months in the run (default: vanilla `earthquake_location_pulse`) |
 | `--json` | Machine-readable output |
 | `-o, --output PATH` | Also write the report to a file |
 

@@ -10,6 +10,10 @@ Commands:
     pdx-profiling compare A B      diff two dumps (before/after an optimization)
     pdx-profiling list             show available profiling CSVs
 
+Every run archives the live dump as profiling_roots.1.csv, shifting older
+copies down to .5 and dropping anything past that, so the previous run is
+still there to compare against after the game overwrites the live file.
+
 Filters:
     -k, --kind SUBSTR              only entries whose kind contains SUBSTR
                                    (effect, event, trigger, script_value, mtth)
@@ -20,9 +24,11 @@ Exit codes: 0 = report produced, 2 = tool failure.
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from collections import defaultdict
@@ -44,6 +50,16 @@ CACHE_TTL_SECONDS = 3600
 
 DOMAINS = ("in_game", "main_menu", "loading_screen")
 VANILLA = "<vanilla>"
+DEFAULT_GAME_ROOT = Path(
+    "/mnt/d/Program Files (x86)/Steam/steamapps/common/Europa Universalis V/game")
+
+# A vanilla on_action that the engine fires once per game month, for one
+# random location. Its Call Count is the number of months in the run. The
+# line comes from the file on disk (a mod may ship its own copy), and the
+# fallback line is where 1.x vanilla puts it.
+MONTH_PULSE_PATH = "common/on_action/location_pulses.txt"
+MONTH_PULSE_NAME = "earthquake_location_pulse"
+MONTH_PULSE_LINE = 23
 
 # Columns the game writes. Average Time (Inclusive/Exclusive) are rounded to
 # three decimals in the dump, so they read as 0 for nearly every row; we
@@ -232,6 +248,8 @@ class SourceIndex:
     def __init__(self, mod_dir):
         self.mod_dir = mod_dir
         self._files = {}
+        # {path: [(dump_line, dump_kind, file_text), ...]} for mismatched rows
+        self.drift_mismatches = defaultdict(list)
 
     def _load(self, path, owners):
         key = (path, tuple(owners))
@@ -297,6 +315,24 @@ class SourceIndex:
                 return name
         return None
 
+    def _check_drift(self, entry, parsed, n):
+        """Flag a mismatch when a row's kind lands on a blank or comment line.
+
+        A trigger, effect, or script_value row that resolves to a line with no
+        code on it means the dump's line numbers have drifted from the file on
+        disk. We record the mismatch but do not try to fix the offset.
+        """
+        if entry.kind not in ("trigger", "effect", "script_value",
+                              "named_script_value", "script_math"):
+            return
+        lines = parsed["lines"]
+        if not 1 <= n <= len(lines):
+            return
+        stripped = lines[n - 1].split("#")[0].strip()
+        if not stripped or stripped in ("{", "}"):
+            self.drift_mismatches[entry.path].append(
+                (n, entry.kind, lines[n - 1].rstrip()))
+
     def classify(self, entry):
         """Return (work, system) for an entry, or (None, None) if unreadable."""
         parsed = self._load(entry.path, entry.owners)
@@ -309,6 +345,7 @@ class SourceIndex:
         lines = parsed["lines"]
         if not 1 <= n <= len(lines):
             return None, None
+        self._check_drift(entry, parsed, n)
         system = parsed["defined_in"].get(n) or "(file top level)"
         # The line itself, then the block it sits in, then what the engine
         # says it was doing.
@@ -493,16 +530,69 @@ def print_table(rows, headers, aligns, out):
 # Report
 # ---------------------------------------------------------------------------
 
-def build_report(path, entries, rows, unparsed, args):
+def month_pulse_line(mod_dir, index):
+    """Line of MONTH_PULSE_NAME in the copy of MONTH_PULSE_PATH the game ran.
+
+    A deployed mod that ships the file wins over vanilla. When no copy is
+    readable, the vanilla line is the best guess.
+    """
+    game_root = Path(os.environ.get("PDX_GAME_ROOT") or DEFAULT_GAME_ROOT)
+    candidates = [mod_dir / mod / domain / MONTH_PULSE_PATH
+                  for mod in sorted(index.get(MONTH_PULSE_PATH, ()))
+                  for domain in DOMAINS]
+    candidates.append(game_root / "in_game" / MONTH_PULSE_PATH)
+    opener = re.compile(r"^\s*%s\s*=\s*\{" % re.escape(MONTH_PULSE_NAME))
+    for path in candidates:
+        try:
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
+                for n, text in enumerate(f, 1):
+                    if opener.match(text):
+                        return n
+        except OSError:
+            continue
+    return MONTH_PULSE_LINE
+
+
+def detect_months(entries, months_from=None, pulse_line=MONTH_PULSE_LINE):
+    """Count the game months in a dump. Returns (months, source) or (None, None).
+
+    months_from is a FILE:LINE the user named. Without it, the count comes
+    from the vanilla monthly pulse, which every EU5 run fires. The largest
+    Call Count among the rows at that line is the month count: the fallback
+    event row can be a little lower than the dispatch rows.
+    """
+    if months_from:
+        path, _, line = months_from.rpartition(":")
+    else:
+        path, line = MONTH_PULSE_PATH, str(pulse_line)
+    calls = max((e.calls for e in entries
+                 if e.path == path and str(e.line) == line), default=0)
+    if calls <= 0:
+        return None, None
+    return calls, "%s:%s" % (path, line)
+
+
+def fmt_ms_per_month(seconds, months):
+    if not months:
+        return ""
+    return "%.1f" % (seconds * 1000.0 / months)
+
+
+def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LINE):
     total_self = sum(e.self_time for e in entries)
     total_inclusive = sum(e.total_time for e in entries)
     total_calls = sum(e.calls for e in entries)
     files = {e.path for e in entries}
+    months, months_source = detect_months(entries, args.months_from, pulse_line)
     out = []
 
     stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
     out.append("PDX PROFILING: %s" % path.name)
     out.append("Dumped: %s" % stamp)
+    if months:
+        out.append("Campaign length: %s months (from %s)" % (fmt_int(months), months_source))
+    elif args.months_from:
+        out.append("Campaign length: unknown (%s is not in this dump)" % args.months_from)
     out.append("%s rows -> %s locations in %s files"
                % (fmt_int(rows), fmt_int(len(entries)), fmt_int(len(files))))
     out.append("Script self time: %s across %s calls"
@@ -550,15 +640,22 @@ def build_report(path, entries, rows, unparsed, args):
     for owner in sorted(by_owner_self, key=lambda o: -by_owner_self[o]):
         if by_owner_self[owner] <= 0 and owner != VANILLA:
             continue
-        table.append([
+        row = [
             short_owner(owner, 44),
             fmt_time(by_owner_self[owner]),
             fmt_pct(by_owner_self[owner], total_self),
             fmt_int(by_owner_calls[owner]),
             str(len(by_owner_files[owner])),
-        ])
-    print_table(table, ["owner", "self", "%", "calls", "files"],
-                ["<", ">", ">", ">", ">"], out)
+        ]
+        if months:
+            row.append(fmt_ms_per_month(by_owner_self[owner], months))
+        table.append(row)
+    headers = ["owner", "self", "%", "calls", "files"]
+    aligns = ["<", ">", ">", ">", ">"]
+    if months:
+        headers.append("ms/mo")
+        aligns.append(">")
+    print_table(table, headers, aligns, out)
     if shared_self:
         out.append("  Percentages can pass 100: a file shipped by several mods")
         out.append("  is counted for each of them. See the next section.")
@@ -643,15 +740,24 @@ def build_report(path, entries, rows, unparsed, args):
     out.append("TOP %d FILES BY SELF TIME" % top)
     table = []
     for path_name in sorted(by_file_self, key=lambda p: -by_file_self[p])[:top]:
-        table.append([
+        row = [
             fmt_time(by_file_self[path_name]),
             fmt_pct(by_file_self[path_name], total_self),
             fmt_int(by_file_calls[path_name]),
             path_name,
             short_owner(by_file_owner[path_name]),
-        ])
-    print_table(table, ["self", "%", "calls", "file", "owner"],
-                [">", ">", ">", "<", "<"], out)
+        ]
+        if months:
+            row.insert(3, fmt_ms_per_month(by_file_self[path_name], months))
+        table.append(row)
+    file_headers = ["self", "%", "calls"]
+    file_aligns = [">", ">", ">"]
+    if months:
+        file_headers.append("ms/mo")
+        file_aligns.append(">")
+    file_headers += ["file", "owner"]
+    file_aligns += ["<", "<"]
+    print_table(table, file_headers, file_aligns, out)
 
     # --- what the work actually is -----------------------------------------
     if not args.no_source:
@@ -661,7 +767,16 @@ def build_report(path, entries, rows, unparsed, args):
         system_self = defaultdict(float)
         system_calls = defaultdict(int)
         system_work = defaultdict(lambda: defaultdict(float))
+        # Track per-system definition-line entry for invocation counts
+        # Key: system name, value: entry whose line is the definition line
+        system_def_entry = {}
         classified = 0.0
+
+        # Build a lookup of entries by (path, line) for definition-line matching
+        entry_by_loc = {}
+        for e in scope:
+            entry_by_loc[(e.path, str(e.line))] = e
+
         for e in scope:
             if e.owners == [VANILLA]:
                 continue
@@ -674,25 +789,74 @@ def build_report(path, entries, rows, unparsed, args):
             system_self[system] += e.self_time
             system_calls[system] += e.calls
             system_work[system][work] += e.self_time
+            # Record the definition-line entry for this system
+            if system and system not in system_def_entry:
+                parsed = sources._load(e.path, e.owners)
+                if parsed:
+                    try:
+                        n = int(e.line)
+                    except (TypeError, ValueError):
+                        n = None
+                    if n and parsed["defined_at"].get(n) is not None:
+                        def_line = parsed["defined_at"][n]
+                        def_entry = entry_by_loc.get((e.path, str(def_line)))
+                        if def_entry:
+                            system_def_entry[system] = def_entry
+
+        # Compute dispatch cost per invocation (change 1)
+        # "effect dispatch" lines are the call-site overhead plus the
+        # callee definition-line overhead. The mean call-line overhead
+        # is the self time of all dispatch-classified rows divided by
+        # the call count of those same rows.
+        dispatch_self = work_self.get("effect dispatch", 0.0)
+        dispatch_calls = work_calls.get("effect dispatch", 0)
+        dispatch_us = ((dispatch_self / dispatch_calls) * 1e6
+                       if dispatch_calls else 0.0)
 
         if work_self:
             out.append("")
             out.append("WHAT THE TIME GOES INTO  (mod script only, %s of it read back"
                        " off disk)" % fmt_time(classified))
+            if dispatch_calls:
+                out.append("  Mean scripted-effect call overhead: %.2f us/call"
+                           " (%s self across %s call+definition lines)"
+                           % (dispatch_us, fmt_time(dispatch_self),
+                              fmt_int(dispatch_calls)))
             table = []
             for work in sorted(work_self, key=lambda w: -work_self[w]):
                 calls = work_calls[work]
-                table.append([
+                us = (work_self[work] / calls) * 1e6 if calls else 0
+                row = [
                     fmt_time(work_self[work]),
                     fmt_pct(work_self[work], classified),
                     fmt_int(calls),
-                    "%.4f" % ((work_self[work] / calls) * 1e6 if calls else 0),
-                    work,
-                ])
-            print_table(table, ["self", "%", "calls", "us/call", "work"],
+                ]
+                if work == "effect dispatch":
+                    row.append("%.2f us/call" % us)
+                else:
+                    row.append("")
+                row.append(work)
+                table.append(row)
+            print_table(table, ["self", "%", "calls", "dispatch cost", "work"],
                         [">", ">", ">", ">", "<"], out)
             out.append("  Vanilla is absent: its script lives in archives, so")
             out.append("  there is nothing on disk to read a line back from.")
+
+            # Drift warnings (change 3)
+            drifted_files = set()
+            if sources.drift_mismatches:
+                out.append("")
+                for drift_path in sorted(sources.drift_mismatches):
+                    mismatches = sources.drift_mismatches[drift_path]
+                    if len(mismatches) < 3:
+                        continue
+                    first = mismatches[0]
+                    out.append("  WARNING: %s has %d line-number mismatches "
+                               "(first at line %d: dump says '%s', file has %r)"
+                               % (drift_path, len(mismatches),
+                                  first[0], first[1],
+                                  first[2] if first[2] else "(blank)"))
+                    drifted_files.add(drift_path)
 
             out.append("")
             out.append("TIME BY SYSTEM  (the definition the time sits inside)")
@@ -701,15 +865,42 @@ def build_report(path, entries, rows, unparsed, args):
                 parts = sorted(system_work[system].items(), key=lambda kv: -kv[1])
                 mix = ", ".join("%s %s" % (fmt_pct(v, system_self[system]), k)
                                 for k, v in parts[:3])
-                table.append([
+                # Change 2: use invocations from definition-line entry
+                def_e = system_def_entry.get(system)
+                runs = def_e.calls if def_e else 0
+                us_per_run = ((system_self[system] / runs) * 1e6
+                              if runs else 0.0)
+                # Mark drifted definitions as unreliable
+                reliable = True
+                if def_e:
+                    if def_e.path in drifted_files:
+                        reliable = False
+                runs_str = fmt_int(runs) if runs else "?"
+                us_str = "%.1f" % us_per_run if runs else "?"
+                if not reliable:
+                    runs_str += "*"
+                row = [
                     fmt_time(system_self[system]),
                     fmt_pct(system_self[system], classified),
-                    fmt_int(system_calls[system]),
+                    runs_str,
+                    us_str,
                     system,
                     mix,
-                ])
-            print_table(table, ["self", "%", "calls", "system", "mostly"],
-                        [">", ">", ">", "<", "<"], out)
+                ]
+                if months:
+                    row.insert(4, fmt_ms_per_month(system_self[system], months))
+                table.append(row)
+            sys_headers = ["self", "%", "runs", "us/run"]
+            sys_aligns = [">", ">", ">", ">"]
+            if months:
+                sys_headers.append("ms/mo")
+                sys_aligns.append(">")
+            sys_headers += ["system", "mostly"]
+            sys_aligns += ["<", "<"]
+            print_table(table, sys_headers, sys_aligns, out)
+            if drifted_files:
+                out.append("  * per-definition runs/us are unreliable: the dump's line "
+                           "numbers have drifted from the file on disk.")
 
     # --- entry points ------------------------------------------------------
     out.append("")
@@ -839,18 +1030,49 @@ def build_json(path, entries, rows, args):
 # Compare
 # ---------------------------------------------------------------------------
 
-def build_compare(path_a, entries_a, path_b, entries_b, args):
-    """Diff two dumps so an optimization can be scored instead of guessed at."""
+def _per_month_deltas(before, after, months_a, months_b, min_ms):
+    """Rank keys by the change in self time per game month.
+
+    before/after map a key to (self seconds, calls). Returns rows of
+    (delta ms/mo, ms/mo before, ms/mo after, calls before, calls after, key).
+    """
+    rows = []
+    for key in set(before) | set(after):
+        self_a, calls_a = before.get(key, (0.0, 0))
+        self_b, calls_b = after.get(key, (0.0, 0))
+        ms_a = self_a * 1000.0 / months_a
+        ms_b = self_b * 1000.0 / months_b
+        if abs(ms_b - ms_a) < min_ms:
+            continue
+        rows.append((ms_b - ms_a, ms_a, ms_b, calls_a, calls_b, key))
+    return rows
+
+
+def build_compare(path_a, entries_a, path_b, entries_b, args, pulse_line=MONTH_PULSE_LINE):
+    """Diff two dumps so an optimization can be scored instead of guessed at.
+
+    Dumps of different lengths compare by self time per game month, per file
+    and per line. The per-call lists skip rare locations: an event that fired
+    a few times has a noisy per-call cost and says little about the change.
+    """
     if args.kind:
         needle = args.kind.lower()
         entries_a = [e for e in entries_a if needle in e.kind.lower()]
         entries_b = [e for e in entries_b if needle in e.kind.lower()]
+    months_a, source_a = detect_months(entries_a, args.months_from, pulse_line)
+    months_b, source_b = detect_months(entries_b, args.months_from, pulse_line)
     a = {(e.kind, e.location): e for e in entries_a}
     b = {(e.kind, e.location): e for e in entries_b}
     self_a = sum(e.self_time for e in entries_a)
     self_b = sum(e.self_time for e in entries_b)
     calls_a = sum(e.calls for e in entries_a)
     calls_b = sum(e.calls for e in entries_b)
+    owner_of = {}
+    for e in entries_a + entries_b:
+        owner_of[e.path] = e.owner_label
+
+    def pct(before, after):
+        return 100.0 * (after - before) / before if before else 0.0
 
     out = []
     out.append("PDX PROFILING COMPARE")
@@ -858,55 +1080,83 @@ def build_compare(path_a, entries_a, path_b, entries_b, args):
     out.append("  after:  %s" % path_b.name)
     out.append("")
     out.append("Self time: %s -> %s  (%+.1f%%)"
-               % (fmt_time(self_a), fmt_time(self_b),
-                  100.0 * (self_b - self_a) / self_a if self_a else 0.0))
+               % (fmt_time(self_a), fmt_time(self_b), pct(self_a, self_b)))
     out.append("Calls:     %s -> %s  (%+.1f%%)"
-               % (fmt_int(calls_a), fmt_int(calls_b),
-                  100.0 * (calls_b - calls_a) / calls_a if calls_a else 0.0))
-    out.append("")
-    out.append("Per-call costs are session-length independent; total time is not.")
+               % (fmt_int(calls_a), fmt_int(calls_b), pct(calls_a, calls_b)))
+
+    top = args.top
+    if months_a and months_b:
+        per_a = self_a * 1000.0 / months_a
+        per_b = self_b * 1000.0 / months_b
+        out.append("Months:    %s -> %s  (from %s)"
+                   % (fmt_int(months_a), fmt_int(months_b),
+                      source_a if source_a == source_b else "%s, %s" % (source_a, source_b)))
+        out.append("Per month: %.1f ms -> %.1f ms  (%+.1f%%)" % (per_a, per_b, pct(per_a, per_b)))
+
+        def fold(entries, key_fn):
+            acc = defaultdict(lambda: [0.0, 0])
+            for e in entries:
+                slot = acc[key_fn(e)]
+                slot[0] += e.self_time
+                slot[1] += e.calls
+            return {k: tuple(v) for k, v in acc.items()}
+
+        sections = (
+            ("FILE", lambda e: e.path, lambda k: (k, owner_of.get(k, VANILLA))),
+            ("LINE", lambda e: (e.kind, e.location),
+             lambda k: ("%s  %s" % (k[1], k[0]), owner_of.get(k[1].rpartition(":")[0], VANILLA))),
+        )
+        for label, key_fn, describe in sections:
+            rows = _per_month_deltas(fold(entries_a, key_fn), fold(entries_b, key_fn),
+                                     months_a, months_b, args.min_ms)
+            worse = sorted((r for r in rows if r[0] > 0), key=lambda r: -r[0])[:top]
+            better = sorted((r for r in rows if r[0] < 0), key=lambda r: r[0])[:top]
+            for title, group in (("REGRESSED", worse), ("IMPROVED", better)):
+                out.append("")
+                out.append("%s BY %s  (self ms per game month)" % (title, label))
+                table = []
+                for delta, ms_before, ms_after, c_before, c_after, key in group:
+                    where, owner = describe(key)
+                    table.append(["%+.2f" % delta, "%.2f" % ms_before, "%.2f" % ms_after,
+                                  fmt_int(c_before), fmt_int(c_after), where,
+                                  short_owner(owner)])
+                print_table(table, ["delta", "before", "after", "calls(b)", "calls(a)",
+                                    label.lower(), "owner"],
+                            [">", ">", ">", ">", ">", "<", "<"], out)
+    else:
+        missing = [p.name for p, m in ((path_a, months_a), (path_b, months_b)) if not m]
+        out.append("")
+        out.append("Months unknown in %s, so the per-month sections are skipped."
+                   % ", ".join(missing))
+        out.append("Pass --months-from FILE:LINE to name a line that runs once a month.")
 
     min_us = args.min_delta
-
+    min_calls = args.min_calls
     deltas = []
     for key in set(a) | set(b):
         ea = a.get(key)
         eb = b.get(key)
-        us_before = ea.us_per_call if ea else 0.0
-        us_after = eb.us_per_call if eb else 0.0
+        # A line that ran in one dump only has no per-call change; the
+        # per-month sections show it.
+        if ea is None or eb is None or min(ea.calls, eb.calls) < min_calls:
+            continue
+        us_before, us_after = ea.us_per_call, eb.us_per_call
         if abs(us_after - us_before) < min_us:
             continue
-        calls_before = ea.calls if ea else 0
-        calls_after = eb.calls if eb else 0
-        owner = (eb.owner_label if eb else ea.owner_label)
         deltas.append((us_after - us_before, us_before, us_after,
-                        calls_before, calls_after, key, owner))
+                       ea.calls, eb.calls, key, eb.owner_label))
 
-    worse = sorted((d for d in deltas if d[0] > 0), key=lambda d: -d[0])[:args.top]
-    better = sorted((d for d in deltas if d[0] < 0), key=lambda d: d[0])[:args.top]
-
-    def fmt_us(us):
-        return "%.2f" % us
-
-    def fmt_us_delta(us):
-        return "%+.2f" % us
-
-    for title, group in (("REGRESSED  (us/call)", worse),
-                         ("IMPROVED  (us/call)", better)):
+    worse = sorted((d for d in deltas if d[0] > 0), key=lambda d: -d[0])[:top]
+    better = sorted((d for d in deltas if d[0] < 0), key=lambda d: d[0])[:top]
+    for title, group in (("REGRESSED PER CALL", worse), ("IMPROVED PER CALL", better)):
         out.append("")
-        out.append("%s" % title)
+        out.append("%s  (us/call; lines with >= %s calls in each dump)"
+                   % (title, fmt_int(min_calls)))
         table = []
-        for delta, before, after, calls_b, calls_a, key, owner in group:
-            table.append([
-                fmt_us_delta(delta),
-                fmt_us(before),
-                fmt_us(after),
-                fmt_int(calls_b),
-                fmt_int(calls_a),
-                key[0],
-                key[1],
-                short_owner(owner),
-            ])
+        for delta, before, after, c_before, c_after, key, owner in group:
+            table.append(["%+.2f" % delta, "%.2f" % before, "%.2f" % after,
+                          fmt_int(c_before), fmt_int(c_after), key[0], key[1],
+                          short_owner(owner)])
         print_table(table, ["delta", "before", "after", "calls(b)", "calls(a)",
                             "kind", "location", "owner"],
                     [">", ">", ">", ">", ">", "<", "<", "<"], out)
@@ -928,6 +1178,91 @@ def fail(message):
     raise SystemExit(2)
 
 
+# The game overwrites one file every time you dump, so a run that is not
+# archived before the next dump is gone. Keep the live file plus five
+# generations behind it, oldest dropped, the way the game rotates error.log.
+
+LIVE_DUMP = "profiling_roots.csv"
+ARCHIVE_SLOTS = 5
+# The game also writes a smaller profiling.csv with the same columns. It holds
+# a fraction of the rows and nothing reads it, so rotation clears it out.
+STALE_DUMPS = ("profiling.csv", "profiling_before.csv", "profiling_roots_before.csv")
+
+
+def archive_path(logs_dir, slot):
+    return logs_dir / ("profiling_roots.%d.csv" % slot)
+
+
+def dump_digest(path):
+    digest = hashlib.blake2b(digest_size=16)
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.digest()
+
+
+def same_dump(left, right):
+    """True when right already holds this dump, so the run needs no archiving.
+
+    Compares content. Timestamps cannot do this job: copying onto a Windows
+    mount rounds the copy's mtime to the whole second, so a fresh archive
+    never matches the file it came from.
+    """
+    if not (left.is_file() and right.is_file()):
+        return False
+    if left.stat().st_size != right.stat().st_size:
+        return False
+    try:
+        return dump_digest(left) == dump_digest(right)
+    except OSError:
+        return False
+
+
+def rotate_dumps(logs_dir):
+    """Push the live dump into slot 1, shifting the rest down. Returns a note."""
+    if not logs_dir.is_dir():
+        return None
+
+    removed = []
+    for name in STALE_DUMPS:
+        stale = logs_dir / name
+        if stale.is_file():
+            try:
+                stale.unlink()
+                removed.append(name)
+            except OSError:
+                pass
+
+    live = logs_dir / LIVE_DUMP
+    if not live.is_file() or same_dump(live, archive_path(logs_dir, 1)):
+        return "removed %s" % ", ".join(removed) if removed else None
+
+    oldest = archive_path(logs_dir, ARCHIVE_SLOTS)
+    if oldest.is_file():
+        try:
+            oldest.unlink()
+        except OSError:
+            return None
+
+    for slot in range(ARCHIVE_SLOTS - 1, 0, -1):
+        current = archive_path(logs_dir, slot)
+        if current.is_file():
+            try:
+                current.rename(archive_path(logs_dir, slot + 1))
+            except OSError:
+                return None
+
+    try:
+        shutil.copy2(live, archive_path(logs_dir, 1))
+    except OSError:
+        return None
+
+    note = "archived %s as %s" % (LIVE_DUMP, archive_path(logs_dir, 1).name)
+    if removed:
+        note += ", removed %s" % ", ".join(removed)
+    return note
+
+
 def find_dumps(logs_dir):
     if not logs_dir.is_dir():
         return []
@@ -946,6 +1281,11 @@ def resolve_dump(arg, logs_dir):
             if candidate.is_file():
                 return candidate
         fail("no such profiling dump: %s" % arg)
+    # The freshest archive shares its mtime with the live dump, so name the
+    # live one outright rather than letting the sort pick between them.
+    live = logs_dir / LIVE_DUMP
+    if live.is_file():
+        return live
     dumps = find_dumps(logs_dir)
     if not dumps:
         fail("no profiling CSV in %s\n"
@@ -989,11 +1329,21 @@ def main(argv=None):
     parser.add_argument("--min-delta", type=float, default=0.01, metavar="US",
                         help="compare: ignore per-call changes below this many "
                              "us/call (default 0.01)")
+    parser.add_argument("--min-calls", type=int, default=100, metavar="N",
+                        help="compare: leave lines with fewer than N calls in a "
+                             "dump out of the per-call lists (default 100)")
+    parser.add_argument("--min-ms", type=float, default=0.01, metavar="MS",
+                        help="compare: ignore per-month changes below this many "
+                             "ms per game month (default 0.01)")
     parser.add_argument("--refresh", action="store_true",
                         help="Rebuild the mod ownership index instead of using cache")
     parser.add_argument("--no-source", action="store_true",
                         help="skip reading mod script off disk, which drops "
                              "the work and system breakdowns")
+    parser.add_argument("--months-from", metavar="FILE:LINE",
+                        help="a line that runs once per game month; its Call "
+                             "Count gives the months in the run (default: the "
+                             "vanilla %s in %s)" % (MONTH_PULSE_NAME, MONTH_PULSE_PATH))
     parser.add_argument("--no-owners", action="store_true",
                         help="Skip mod attribution (faster, everything reads vanilla)")
     parser.add_argument("-o", "--output", metavar="PATH",
@@ -1006,6 +1356,8 @@ def main(argv=None):
     logs_dir = resolve_logs_dir(cfg)
     mod_dir = resolve_mod_dir(cfg)
 
+    rotation_note = rotate_dumps(logs_dir)
+
     if args.file == "list":
         dumps = find_dumps(logs_dir)
         if not dumps:
@@ -1014,10 +1366,15 @@ def main(argv=None):
         print("Profiling dumps in %s" % logs_dir)
         for p in dumps:
             stamp = datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-            print("  %-28s %10s KB  %s" % (p.name, fmt_int(p.stat().st_size // 1024), stamp))
+            label = "live" if p.name == LIVE_DUMP else ""
+            print("  %-28s %10s KB  %s  %s"
+                  % (p.name, fmt_int(p.stat().st_size // 1024), stamp, label))
+        if rotation_note:
+            print("\n%s" % rotation_note)
         return 0
 
     index = {} if args.no_owners else load_mod_index(mod_dir, refresh=args.refresh)
+    pulse_line = month_pulse_line(mod_dir, index)
 
     if args.file == "compare":
         if not args.second or not args.third:
@@ -1026,12 +1383,12 @@ def main(argv=None):
         path_b = resolve_dump(args.third, logs_dir)
         entries_a, _, _ = load(path_a, index)
         entries_b, _, _ = load(path_b, index)
-        report = build_compare(path_a, entries_a, path_b, entries_b, args)
+        report = build_compare(path_a, entries_a, path_b, entries_b, args, pulse_line)
     else:
         path = resolve_dump(args.file, logs_dir)
         entries, rows, unparsed = load(path, index)
         report = (build_json(path, entries, rows, args) if args.json
-                  else build_report(path, entries, rows, unparsed, args))
+                  else build_report(path, entries, rows, unparsed, args, pulse_line))
 
     print(report)
     if args.output:
