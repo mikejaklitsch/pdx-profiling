@@ -1,5 +1,9 @@
 # pdx-profiling
 
+> Part of **[pdx-toolkit](https://github.com/mikejaklitsch/pdx-toolkit)**, developer tooling and AI-agent integration for *Europa Universalis V* modding.
+>
+> **In plain English:** turns the game's 60,000-row profiler dump into a short report by mod and system, with a before/after compare.
+
 Turns EU5's script profiling CSV dump into a short report.
 
 The game writes ~60k rows listing every script location it touched. Most of
