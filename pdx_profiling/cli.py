@@ -36,9 +36,13 @@ import re
 import shutil
 import sys
 import time
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+
+from pdx_utilities.scanner import split_line
+from pdx_utilities.script_parser import parse, tokenize
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -260,9 +264,100 @@ def owners_of(path, index):
 # kind of work it performs, so the report can answer "how much of the budget
 # goes on writing variables" rather than only "which line is hot".
 #
-# Vanilla is not classified: the game ships its script inside archives, so
-# there is nothing on disk to read.
+# Only mod script is classified. Vanilla script is loose on disk under the
+# game folder and is read to fix line numbers (see engine_line_map), but the
+# work and system breakdowns are about the mods.
 # ---------------------------------------------------------------------------
+
+# Inside the definitions in these folders, the engine numbers lines from the
+# definition's own line counting only lines that hold code: full-line comments
+# and blank lines are skipped. It likely keeps these bodies as comment-stripped
+# text for $param$ expansion. Checked against loose vanilla files: every other
+# folder's rows line up with the file as it is.
+CODE_LINE_FOLDERS = ("common/scripted_effects/", "common/scripted_triggers/")
+
+
+def script_file(path, owner, roots):
+    """The copy of a dump path the game ran: the owning mod's, else vanilla's.
+
+    Vanilla includes the DLC folders under game/dlc, which hold script too.
+    """
+    if owner == VANILLA:
+        root = game_root()
+        bases = [root] + sorted((root / "dlc").glob("*/"))
+    else:
+        bases = [roots[owner]] if owner in roots else []
+    for base in bases:
+        for domain in DOMAINS:
+            candidate = base / domain / path
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+class Script:
+    """One script file, read with the shared pdx-utilities tokenizer and parser.
+
+    lines are the file's text lines, definitions are the top-level blocks as
+    (name, first line, last line), and code_lines are the lines holding at
+    least one token that is not a comment.
+    """
+
+    def __init__(self, text):
+        self.lines = text.split("\n")
+        self.tokens = tokenize(text)
+        starts = [0] + [m.end() for m in re.finditer("\n", text)]
+        try:
+            nodes = parse(self.tokens, text, strict=False, positions=True)
+        except ValueError:
+            nodes = []
+        self.definitions = [
+            (node.get("key"), bisect_right(starts, node["_start"]),
+             bisect_right(starts, node["_end"] - 1))
+            for node in nodes
+            if node.get("type") == "node" and isinstance(node.get("val"), list)]
+        self.code_lines = sorted({t["line"] for t in self.tokens
+                                  if t["type"] != "comment"})
+
+    @classmethod
+    def read(cls, file):
+        if file is None:
+            return None
+        try:
+            return cls(file.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            return None
+
+    def engine_line_map(self):
+        """{dump line: file line} for the code-line numbering of CODE_LINE_FOLDERS.
+
+        The k-th code line of a definition is reported as its first line + k.
+        The map stops at the definition's closing brace; lines outside every
+        definition keep their own number.
+        """
+        remap = {}
+        for _name, first, last in self.definitions:
+            lo = bisect_left(self.code_lines, first)
+            hi = bisect_right(self.code_lines, last)
+            for k, real in enumerate(self.code_lines[lo:hi]):
+                remap[first + k] = real
+        return remap
+
+
+def remap_engine_lines(entries, roots):
+    """Move dump lines in CODE_LINE_FOLDERS files onto the real file lines."""
+    maps = {}
+    for e in entries:
+        if not e.path.startswith(CODE_LINE_FOLDERS):
+            continue
+        if e.path not in maps:
+            script = Script.read(script_file(e.path, e.owners[0], roots))
+            maps[e.path] = script.engine_line_map() if script else {}
+        try:
+            n = int(e.line)
+        except (TypeError, ValueError):
+            continue
+        e.line = str(maps[e.path].get(n, n))
 
 # Ordered most specific first. The first rule that matches a line wins, so
 # arithmetic must come after the named operations that also open a block.
@@ -324,61 +419,42 @@ class SourceIndex:
 
     def _load(self, path, owners):
         key = (path, tuple(owners))
-        if key in self._files:
-            return self._files[key]
-        parsed = None
-        for owner in owners:
-            if owner not in self.roots:
-                continue
-            for domain in DOMAINS:
-                candidate = self.roots[owner] / domain / path
-                if candidate.is_file():
-                    try:
-                        text = candidate.read_text(encoding="utf-8-sig")
-                    except OSError:
-                        continue
-                    parsed = self._parse(text.split("\n"))
-                    break
-            if parsed:
-                break
-        self._files[key] = parsed
-        return parsed
+        if key not in self._files:
+            script = None
+            if owners[0] in self.roots:
+                script = Script.read(script_file(path, owners[0], self.roots))
+            self._files[key] = self._parse(script) if script else None
+        return self._files[key]
 
     @staticmethod
-    def _parse(lines):
+    def _parse(script):
+        lines = script.lines
+        # The line whose '{' opened the block a line sits in, taken before
+        # that line's own braces, so a closing brace belongs to its opener.
         opened_by = {}
+        stack = []
+        tokens = iter(script.tokens)
+        token = next(tokens, None)
+        for i in range(1, len(lines) + 1):
+            opened_by[i] = stack[-1] if stack else i
+            while token is not None and token["line"] == i:
+                if token["type"] == "op" and token["val"] == "{":
+                    stack.append(i)
+                elif token["type"] == "op" and token["val"] == "}" and stack:
+                    stack.pop()
+                token = next(tokens, None)
         defined_in = {}
         defined_at = {}
-        stack = []
-        depth = 0
-        current = None
-        current_at = None
-        for i, raw in enumerate(lines, 1):
-            code = raw.split("#")[0]
-            match = re.match(r'^([A-Za-z_$][\w$]*)\s*=\s*\{', code)
-            if depth == 0 and match:
-                current = match.group(1)
-                current_at = i
-            opened_by[i] = stack[-1] if stack else i
-            defined_in[i] = current
-            defined_at[i] = current_at
-            opens = code.count("{")
-            closes = code.count("}")
-            for _ in range(opens):
-                stack.append(i)
-            for _ in range(closes):
-                if stack:
-                    stack.pop()
-            depth += opens - closes
-            if current and depth <= 0:
-                current = None
-                current_at = None
+        for name, first, last in script.definitions:
+            for i in range(first, last + 1):
+                defined_in[i] = name
+                defined_at[i] = first
         return {"lines": lines, "opened_by": opened_by,
                 "defined_in": defined_in, "defined_at": defined_at}
 
     @staticmethod
     def _label(text):
-        stripped = text.split("#")[0].strip()
+        stripped = split_line(text)[0].strip()
         if not stripped:
             return None
         for name, rx in WORK_RULES:
@@ -391,7 +467,8 @@ class SourceIndex:
 
         A trigger, effect, or script_value row that resolves to a line with no
         code on it means the dump's line numbers have drifted from the file on
-        disk. We record the mismatch but do not try to fix the offset.
+        disk. Line numbers in CODE_LINE_FOLDERS were remapped at load, so a
+        hit there is real drift too. We record it but do not fix the offset.
         """
         if entry.kind not in ("trigger", "effect", "script_value",
                               "named_script_value", "script_math"):
@@ -399,7 +476,7 @@ class SourceIndex:
         lines = parsed["lines"]
         if not 1 <= n <= len(lines):
             return
-        stripped = lines[n - 1].split("#")[0].strip()
+        stripped = split_line(lines[n - 1])[0].strip()
         if not stripped or stripped in ("{", "}"):
             self.drift_mismatches[entry.path].append(
                 (n, entry.kind, lines[n - 1].rstrip()))
@@ -609,20 +686,11 @@ def month_pulse_line(playset, index):
     readable, the vanilla line is the best guess.
     """
     roots = playset.roots if playset else {}
-    candidates = [roots[mod] / domain / MONTH_PULSE_PATH
-                  for mod in owners_of(MONTH_PULSE_PATH, index)
-                  if mod in roots
-                  for domain in DOMAINS]
-    candidates.append(game_root() / "in_game" / MONTH_PULSE_PATH)
-    opener = re.compile(r"^\s*%s\s*=\s*\{" % re.escape(MONTH_PULSE_NAME))
-    for path in candidates:
-        try:
-            with open(path, encoding="utf-8-sig", errors="replace") as f:
-                for n, text in enumerate(f, 1):
-                    if opener.match(text):
-                        return n
-        except OSError:
-            continue
+    for owner in (owners_of(MONTH_PULSE_PATH, index)[0], VANILLA):
+        script = Script.read(script_file(MONTH_PULSE_PATH, owner, roots))
+        for name, first, _last in (script.definitions if script else ()):
+            if name == MONTH_PULSE_NAME:
+                return first
     return MONTH_PULSE_LINE
 
 
@@ -909,8 +977,7 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
                 table.append(row)
             print_table(table, ["self", "%", "calls", "dispatch cost", "work"],
                         [">", ">", ">", ">", "<"], out)
-            out.append("  Vanilla is absent: its script lives in archives, so")
-            out.append("  there is nothing on disk to read a line back from.")
+            out.append("  Vanilla is left out: this breakdown covers mod script only.")
 
             # Drift warnings (change 3)
             drifted_files = set()
@@ -1367,12 +1434,13 @@ def resolve_dump(arg, logs_dir):
     return dumps[0]
 
 
-def load(path, index):
+def load(path, index, playset=None):
     try:
         entries, rows, unparsed = parse_csv(path)
     except (OSError, ValueError) as exc:
         fail("%s: %s" % (path.name, exc))
     attribute(entries, index)
+    remap_engine_lines(entries, playset.roots if playset else {})
     return entries, rows, unparsed
 
 
@@ -1474,14 +1542,14 @@ def main(argv=None):
         path_b = resolve_dump(args.third, logs_dir)
         ps_a, index_a, pulse_a = owners_for(names[0])
         ps_b, index_b, pulse_b = owners_for(names[-1])
-        entries_a, _, _ = load(path_a, index_a)
-        entries_b, _, _ = load(path_b, index_b)
+        entries_a, _, _ = load(path_a, index_a, ps_a)
+        entries_b, _, _ = load(path_b, index_b, ps_b)
         report = build_compare(path_a, entries_a, path_b, entries_b, args,
                                (pulse_a, pulse_b), (ps_a, ps_b))
     else:
         path = resolve_dump(args.file, logs_dir)
         ps, index, pulse_line = owners_for(names[0])
-        entries, rows, unparsed = load(path, index)
+        entries, rows, unparsed = load(path, index, ps)
         report = (build_json(path, entries, rows, args, ps) if args.json
                   else build_report(path, entries, rows, unparsed, args,
                                     pulse_line, ps))

@@ -77,6 +77,14 @@ line in the copy the game ran: a loaded mod's copy first, then vanilla under
 Tables then show self time for one game month, so dumps of different lengths
 compare directly.
 
+**Line numbers in scripted effects and triggers.** Inside a definition in
+`common/scripted_effects/` or `common/scripted_triggers/`, the engine numbers
+lines from the definition's own line but counts only lines that hold code:
+full-line comments and blank lines are skipped. The tool maps those rows back
+to the real file line (mod or vanilla copy, whichever ran) when it reads the
+dump, so every `path:line` in the report points at the line in the file.
+Other folders are numbered as the file is and are left alone.
+
 **Line-drift warnings.** The game records line numbers at load time, but the
 file on disk may have changed since. When the tool detects rows whose kind
 (trigger, effect, script_value) lands on a blank or comment-only line in the
@@ -84,9 +92,11 @@ current file, it prints a warning naming the file and the number of
 mismatches. Per-definition `runs` and `us/run` values from drifted files are
 marked with `*` to flag them as unreliable. File-level totals are unaffected.
 
-Vanilla is never labelled, because the game ships its script inside archives
-and there is no line on disk to read. Mod lines are read from the copy the
-playset loaded, so another mod's override of the same file is never read.
+Vanilla is left out of the work and system breakdowns, which cover mod
+script only. Vanilla script is loose on disk under the game folder (and
+`game/dlc/`), and the tool does read it to fix line numbers. Mod lines are
+read from the copy the playset loaded, so another mod's override of the same
+file is never read.
 
 ## Ownership
 

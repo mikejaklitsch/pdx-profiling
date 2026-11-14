@@ -7,6 +7,7 @@ name = "pdx-profiling"
 version = "1.0.0"
 description = "Paradox (EU5) script profiler analyzer"
 requires-python = ">=3.10"
+dependencies = ["pdx-utilities @ git+https://github.com/mikejaklitsch/pdx-utilities.git"]
 
 [project.scripts]
 pdx-profiling = "pdx_profiling.cli:main"
