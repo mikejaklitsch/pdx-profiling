@@ -14,6 +14,11 @@ Every run archives the live dump as profiling_roots.1.csv, shifting older
 copies down to .5 and dropping anything past that, so the previous run is
 still there to compare against after the game overwrites the live file.
 
+Ownership:
+    -p, --playset NAME             attribute rows to this playset's mods, in its
+                                   load order (default: the active playset);
+                                   compare takes it twice (before, after)
+
 Filters:
     -k, --kind SUBSTR              only entries whose kind contains SUBSTR
                                    (effect, event, trigger, script_value, mtth)
@@ -45,7 +50,7 @@ DEFAULT_MOD_DIR = Path(
     "/mnt/c/Users/Mjaklitsch/Documents/Paradox Interactive/Europa Universalis V/mod")
 LOGS_CONFIG_PATH = Path.home() / ".config" / "pdx-logs.json"
 CONFIG_PATH = Path.home() / ".config" / "pdx-profiling.json"
-CACHE_PATH = Path.home() / ".cache" / "pdx-profiling" / "mod-index.json"
+CACHE_DIR = Path.home() / ".cache" / "pdx-profiling"
 CACHE_TTL_SECONDS = 3600
 
 DOMAINS = ("in_game", "main_menu", "loading_screen")
@@ -106,80 +111,145 @@ def resolve_mod_dir(cfg):
 
 
 # ---------------------------------------------------------------------------
+# Playsets
+#
+# The game loads exactly the enabled mods of one playset, in its order, so
+# that list is what ownership is matched against. The reader follows
+# pdx-game's (playsets.json next to the mod folder, enabled entries of
+# orderedListMods, Windows paths mapped to /mnt); pdx-game is a separate
+# pipx venv, so it is copied rather than imported.
+# ---------------------------------------------------------------------------
+
+class Playset:
+    """A playset's name and its enabled mods as [(name, folder), ...] in load order."""
+
+    def __init__(self, name, mods):
+        self.name = name
+        self.mods = mods
+
+    @property
+    def roots(self):
+        return dict(self.mods)
+
+
+def win_to_wsl(path):
+    path = path.replace("\\", "/")
+    m = re.match(r"^([A-Za-z]):/(.*)$", path)
+    return Path("/mnt/%s/%s" % (m.group(1).lower(), m.group(2))) if m else Path(path)
+
+
+def mod_display_name(folder):
+    """The name in the mod's .metadata/metadata.json, else the folder name."""
+    try:
+        with open(folder / ".metadata" / "metadata.json", encoding="utf-8-sig") as f:
+            name = json.load(f).get("name")
+        if name:
+            return str(name)
+    except (OSError, ValueError):
+        pass
+    return folder.name
+
+
+def load_playset(mod_dir, name=None):
+    """Read one playset from playsets.json: the named one, else the active one."""
+    path = mod_dir.parent / "playsets.json"
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            sets = json.load(f).get("playsets", [])
+    except (OSError, ValueError) as exc:
+        fail("cannot read %s: %s" % (path, exc))
+    if name:
+        found = [ps for ps in sets if ps.get("name") == name]
+        if not found:
+            found = [ps for ps in sets
+                     if str(ps.get("name", "")).lower() == name.lower()]
+        if len(found) != 1:
+            fail("no playset named %r. Known playsets:\n  %s"
+                 % (name, "\n  ".join(str(ps.get("name")) for ps in sets)))
+    else:
+        found = [ps for ps in sets if ps.get("isActive")]
+        if not found:
+            fail("no active playset in %s; pass --playset NAME" % path)
+    ps = found[0]
+    mods = []
+    for m in ps.get("orderedListMods", []):
+        if not m.get("isEnabled", True) or not m.get("path"):
+            continue
+        folder = win_to_wsl(m["path"].rstrip("/\\"))
+        mods.append((mod_display_name(folder), folder))
+    return Playset(ps.get("name"), mods)
+
+
+# ---------------------------------------------------------------------------
 # Mod ownership index
 # ---------------------------------------------------------------------------
 
-def build_mod_index(mod_dir):
-    """Map a domain-relative script path to the deployed mods that ship it.
+def build_mod_index(playset):
+    """Map a domain-relative script path to the playset mods that ship it.
 
     The profiler writes paths with the domain stripped, so
     'common/scripted_effects/x.txt' is really '<root>/in_game/common/...'.
-    Only deployed mod roots are indexed: dot-directories (.dev-mods and the
-    worktrees under them) are what you edit, not what the game loaded.
+    Owners are listed in load order, so the last one is the copy that ran.
     """
-    index = defaultdict(set)
-    if not mod_dir.is_dir():
-        return index
-    for mod in sorted(mod_dir.iterdir()):
-        if not mod.is_dir() or mod.name.startswith("."):
-            continue
+    index = defaultdict(list)
+    for name, folder in playset.mods:
         for domain in DOMAINS:
-            base = mod / domain
+            base = folder / domain
             if not base.is_dir():
                 continue
             base_str = str(base)
             for dirpath, _dirnames, filenames in os.walk(base):
                 rel_dir = os.path.relpath(dirpath, base_str)
-                for name in filenames:
-                    rel = name if rel_dir == "." else os.path.join(rel_dir, name)
-                    index[rel.replace("\\", "/")].add(mod.name)
+                for fname in filenames:
+                    rel = fname if rel_dir == "." else os.path.join(rel_dir, fname)
+                    owners = index[rel.replace("\\", "/")]
+                    if name not in owners:
+                        owners.append(name)
     return index
 
 
-def load_mod_index(mod_dir, refresh=False):
-    """Return the ownership index, cached because the walk costs a few seconds."""
-    try:
-        mods = sorted(d.name for d in mod_dir.iterdir()
-                      if d.is_dir() and not d.name.startswith("."))
-    except OSError:
-        return {}
-    signature = {"mod_dir": str(mod_dir), "mods": mods}
+def load_mod_index(playset, refresh=False):
+    """Return the ownership index, cached because the walk costs a few seconds.
+
+    The cache file is named for the playset's mod list, so another playset
+    (or the same one with mods added, removed, or reordered) never reads it.
+    """
+    signature = [[name, str(folder)] for name, folder in playset.mods]
+    digest = hashlib.blake2b(json.dumps(signature).encode("utf-8"),
+                             digest_size=8).hexdigest()
+    cache_path = CACHE_DIR / ("mod-index-%s.json" % digest)
 
     if not refresh:
         try:
-            with open(CACHE_PATH, encoding="utf-8") as f:
+            with open(cache_path, encoding="utf-8") as f:
                 cached = json.load(f)
             fresh = time.time() - cached.get("built_at", 0) < CACHE_TTL_SECONDS
             if fresh and cached.get("signature") == signature:
-                return {k: set(v) for k, v in cached["index"].items()}
+                return cached["index"]
         except (OSError, ValueError, KeyError):
             pass
 
-    index = build_mod_index(mod_dir)
+    index = build_mod_index(playset)
     try:
-        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump({
-                "built_at": time.time(),
-                "signature": signature,
-                "index": {k: sorted(v) for k, v in index.items()},
-            }, f)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump({"built_at": time.time(), "signature": signature,
+                       "index": index}, f)
     except OSError:
         pass
     return index
 
 
 def owners_of(path, index):
-    """List the mods that ship a script path, or [VANILLA] if none do.
+    """The mod whose copy of a script path ran, as a one-item list.
 
-    A path present in more than one mod is a load-order collision: only the
-    last mod in order actually ran, and the profiler cannot tell us which.
-    Every claimant is kept so the ambiguity stays visible.
+    When several loaded mods ship the path, the last in load order wins.
+    A path no loaded mod ships is [VANILLA].
     """
     owners = index.get(path)
     if not owners:
         return [VANILLA]
-    return sorted(owners)
+    return [owners[-1]]
 
 
 # ---------------------------------------------------------------------------
@@ -245,8 +315,9 @@ class SourceIndex:
     construct they belong to instead of in an 'other' bucket.
     """
 
-    def __init__(self, mod_dir):
-        self.mod_dir = mod_dir
+    def __init__(self, roots):
+        # {mod name: folder} for the playset's mods
+        self.roots = roots
         self._files = {}
         # {path: [(dump_line, dump_kind, file_text), ...]} for mismatched rows
         self.drift_mismatches = defaultdict(list)
@@ -257,10 +328,10 @@ class SourceIndex:
             return self._files[key]
         parsed = None
         for owner in owners:
-            if owner == VANILLA:
+            if owner not in self.roots:
                 continue
             for domain in DOMAINS:
-                candidate = self.mod_dir / owner / domain / path
+                candidate = self.roots[owner] / domain / path
                 if candidate.is_file():
                     try:
                         text = candidate.read_text(encoding="utf-8-sig")
@@ -419,10 +490,7 @@ class Entry:
 
     @property
     def owner_label(self):
-        """One mod name, or 'name +N' when several mods ship the same path."""
-        if len(self.owners) == 1:
-            return self.owners[0]
-        return "%s +%d" % (self.owners[0], len(self.owners) - 1)
+        return self.owners[0]
 
     @property
     def us_per_call(self):
@@ -530,17 +598,22 @@ def print_table(rows, headers, aligns, out):
 # Report
 # ---------------------------------------------------------------------------
 
-def month_pulse_line(mod_dir, index):
+def game_root():
+    return Path(os.environ.get("PDX_GAME_ROOT") or DEFAULT_GAME_ROOT)
+
+
+def month_pulse_line(playset, index):
     """Line of MONTH_PULSE_NAME in the copy of MONTH_PULSE_PATH the game ran.
 
-    A deployed mod that ships the file wins over vanilla. When no copy is
+    The loaded mod that ships the file wins over vanilla. When no copy is
     readable, the vanilla line is the best guess.
     """
-    game_root = Path(os.environ.get("PDX_GAME_ROOT") or DEFAULT_GAME_ROOT)
-    candidates = [mod_dir / mod / domain / MONTH_PULSE_PATH
-                  for mod in sorted(index.get(MONTH_PULSE_PATH, ()))
+    roots = playset.roots if playset else {}
+    candidates = [roots[mod] / domain / MONTH_PULSE_PATH
+                  for mod in owners_of(MONTH_PULSE_PATH, index)
+                  if mod in roots
                   for domain in DOMAINS]
-    candidates.append(game_root / "in_game" / MONTH_PULSE_PATH)
+    candidates.append(game_root() / "in_game" / MONTH_PULSE_PATH)
     opener = re.compile(r"^\s*%s\s*=\s*\{" % re.escape(MONTH_PULSE_NAME))
     for path in candidates:
         try:
@@ -578,7 +651,20 @@ def fmt_ms_per_month(seconds, months):
     return "%.1f" % (seconds * 1000.0 / months)
 
 
-def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LINE):
+def vanilla_overrides(entries):
+    """{mod: sorted paths} for dump paths a loaded mod ships over a vanilla file."""
+    root = game_root()
+    found = defaultdict(set)
+    for e in entries:
+        if e.owners == [VANILLA] or e.path in found[e.owners[0]]:
+            continue
+        if any((root / domain / e.path).is_file() for domain in DOMAINS):
+            found[e.owners[0]].add(e.path)
+    return {mod: sorted(paths) for mod, paths in found.items() if paths}
+
+
+def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LINE,
+                 playset=None):
     total_self = sum(e.self_time for e in entries)
     total_inclusive = sum(e.total_time for e in entries)
     total_calls = sum(e.calls for e in entries)
@@ -589,6 +675,9 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
     stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
     out.append("PDX PROFILING: %s" % path.name)
     out.append("Dumped: %s" % stamp)
+    if playset:
+        out.append("Playset: %s (%s)" % (playset.name, ", ".join(
+            name for name, _ in playset.mods) or "no mods"))
     if months:
         out.append("Campaign length: %s months (from %s)" % (fmt_int(months), months_source))
     elif args.months_from:
@@ -623,23 +712,19 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
     by_owner_self = defaultdict(float)
     by_owner_calls = defaultdict(int)
     by_owner_files = defaultdict(set)
-    shared_self = defaultdict(float)
-    shared_owners = {}
+    # Every loaded mod gets a row, so one that cost nothing shows as zero.
+    for name, _ in (playset.mods if playset else ()):
+        by_owner_self[name] += 0.0
     for e in entries:
-        for owner in e.owners:
-            by_owner_self[owner] += e.self_time
-            by_owner_calls[owner] += e.calls
-            by_owner_files[owner].add(e.path)
-        if len(e.owners) > 1:
-            shared_self[e.path] += e.self_time
-            shared_owners[e.path] = e.owners
+        owner = e.owners[0]
+        by_owner_self[owner] += e.self_time
+        by_owner_calls[owner] += e.calls
+        by_owner_files[owner].add(e.path)
 
     out.append("")
     out.append("SELF TIME BY OWNER")
     table = []
     for owner in sorted(by_owner_self, key=lambda o: -by_owner_self[o]):
-        if by_owner_self[owner] <= 0 and owner != VANILLA:
-            continue
         row = [
             short_owner(owner, 44),
             fmt_time(by_owner_self[owner]),
@@ -656,25 +741,10 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
         headers.append("ms/mo")
         aligns.append(">")
     print_table(table, headers, aligns, out)
-    if shared_self:
-        out.append("  Percentages can pass 100: a file shipped by several mods")
-        out.append("  is counted for each of them. See the next section.")
-
-    # --- collisions --------------------------------------------------------
-    if shared_self:
-        out.append("")
-        out.append("PATHS SHIPPED BY MORE THAN ONE MOD  (%d files)" % len(shared_self))
-        out.append("  Only the last mod in load order actually ran. The dump does")
-        out.append("  not record which, so this cost belongs to exactly one of the")
-        out.append("  mods listed and is guesswork for the rest.")
-        table = []
-        for path_name in sorted(shared_self, key=lambda p: -shared_self[p])[:args.top]:
-            table.append([
-                fmt_time(shared_self[path_name]),
-                path_name,
-                ", ".join(shared_owners[path_name]),
-            ])
-        print_table(table, ["self", "file", "claimed by"], [">", "<", "<"], out)
+    for mod, paths in sorted(vanilla_overrides(entries).items()):
+        out.append("  %s replaces %d vanilla file%s: %s"
+                   % (mod, len(paths), "" if len(paths) == 1 else "s",
+                      ", ".join(paths[:5]) + (", ..." if len(paths) > 5 else "")))
 
     scope = entries
     if args.mod:
@@ -761,7 +831,7 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
 
     # --- what the work actually is -----------------------------------------
     if not args.no_source:
-        sources = SourceIndex(resolve_mod_dir(load_config()))
+        sources = SourceIndex(playset.roots if playset else {})
         work_self = defaultdict(float)
         work_calls = defaultdict(int)
         system_self = defaultdict(float)
@@ -998,7 +1068,7 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
     return "\n".join(out)
 
 
-def build_json(path, entries, rows, args):
+def build_json(path, entries, rows, args, playset=None):
     total_self = sum(e.self_time for e in entries)
     by_owner = defaultdict(float)
     for e in entries:
@@ -1007,6 +1077,7 @@ def build_json(path, entries, rows, args):
     ranked = sorted(entries, key=lambda e: -e.self_time)[:args.top]
     return json.dumps({
         "file": str(path),
+        "playset": playset.name if playset else None,
         "rows": rows,
         "locations": len(entries),
         "total_self_time": round(total_self, 6),
@@ -1048,7 +1119,9 @@ def _per_month_deltas(before, after, months_a, months_b, min_ms):
     return rows
 
 
-def build_compare(path_a, entries_a, path_b, entries_b, args, pulse_line=MONTH_PULSE_LINE):
+def build_compare(path_a, entries_a, path_b, entries_b, args,
+                  pulse_lines=(MONTH_PULSE_LINE, MONTH_PULSE_LINE),
+                  playsets=(None, None)):
     """Diff two dumps so an optimization can be scored instead of guessed at.
 
     Dumps of different lengths compare by self time per game month, per file
@@ -1059,8 +1132,8 @@ def build_compare(path_a, entries_a, path_b, entries_b, args, pulse_line=MONTH_P
         needle = args.kind.lower()
         entries_a = [e for e in entries_a if needle in e.kind.lower()]
         entries_b = [e for e in entries_b if needle in e.kind.lower()]
-    months_a, source_a = detect_months(entries_a, args.months_from, pulse_line)
-    months_b, source_b = detect_months(entries_b, args.months_from, pulse_line)
+    months_a, source_a = detect_months(entries_a, args.months_from, pulse_lines[0])
+    months_b, source_b = detect_months(entries_b, args.months_from, pulse_lines[1])
     a = {(e.kind, e.location): e for e in entries_a}
     b = {(e.kind, e.location): e for e in entries_b}
     self_a = sum(e.self_time for e in entries_a)
@@ -1076,8 +1149,9 @@ def build_compare(path_a, entries_a, path_b, entries_b, args, pulse_line=MONTH_P
 
     out = []
     out.append("PDX PROFILING COMPARE")
-    out.append("  before: %s" % path_a.name)
-    out.append("  after:  %s" % path_b.name)
+    for label, p, ps in (("before:", path_a, playsets[0]), ("after: ", path_b, playsets[1])):
+        out.append("  %s %s%s" % (label, p.name,
+                                   "  (playset %s)" % ps.name if ps else ""))
     out.append("")
     out.append("Self time: %s -> %s  (%+.1f%%)"
                % (fmt_time(self_a), fmt_time(self_b), pct(self_a, self_b)))
@@ -1335,6 +1409,11 @@ def main(argv=None):
     parser.add_argument("--min-ms", type=float, default=0.01, metavar="MS",
                         help="compare: ignore per-month changes below this many "
                              "ms per game month (default 0.01)")
+    parser.add_argument("-p", "--playset", action="append", metavar="NAME",
+                        help="Attribute rows to this playset's enabled mods, in "
+                             "its load order (default: the active playset). "
+                             "compare: give it twice for the before and after "
+                             "dumps; once applies to both")
     parser.add_argument("--refresh", action="store_true",
                         help="Rebuild the mod ownership index instead of using cache")
     parser.add_argument("--no-source", action="store_true",
@@ -1373,22 +1452,39 @@ def main(argv=None):
             print("\n%s" % rotation_note)
         return 0
 
-    index = {} if args.no_owners else load_mod_index(mod_dir, refresh=args.refresh)
-    pulse_line = month_pulse_line(mod_dir, index)
+    names = args.playset or [None]
+    if len(names) > (2 if args.file == "compare" else 1):
+        fail("--playset is given once (twice for compare: before, after)")
+    playsets = {}
+
+    def owners_for(name):
+        """(playset, index, month pulse line) for a playset name, built once."""
+        if args.no_owners:
+            return None, {}, month_pulse_line(None, {})
+        if name not in playsets:
+            ps = load_playset(mod_dir, name)
+            index = load_mod_index(ps, refresh=args.refresh)
+            playsets[name] = (ps, index, month_pulse_line(ps, index))
+        return playsets[name]
 
     if args.file == "compare":
         if not args.second or not args.third:
             fail("compare needs two files (before, after)")
         path_a = resolve_dump(args.second, logs_dir)
         path_b = resolve_dump(args.third, logs_dir)
-        entries_a, _, _ = load(path_a, index)
-        entries_b, _, _ = load(path_b, index)
-        report = build_compare(path_a, entries_a, path_b, entries_b, args, pulse_line)
+        ps_a, index_a, pulse_a = owners_for(names[0])
+        ps_b, index_b, pulse_b = owners_for(names[-1])
+        entries_a, _, _ = load(path_a, index_a)
+        entries_b, _, _ = load(path_b, index_b)
+        report = build_compare(path_a, entries_a, path_b, entries_b, args,
+                               (pulse_a, pulse_b), (ps_a, ps_b))
     else:
         path = resolve_dump(args.file, logs_dir)
+        ps, index, pulse_line = owners_for(names[0])
         entries, rows, unparsed = load(path, index)
-        report = (build_json(path, entries, rows, args) if args.json
-                  else build_report(path, entries, rows, unparsed, args, pulse_line))
+        report = (build_json(path, entries, rows, args, ps) if args.json
+                  else build_report(path, entries, rows, unparsed, args,
+                                    pulse_line, ps))
 
     print(report)
     if args.output:

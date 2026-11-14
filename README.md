@@ -13,6 +13,7 @@ them cost nothing. This finds the ones that do, and says which mod owns them.
 pdx-profiling                       # newest dump in the log dir
 pdx-profiling list                  # what dumps exist
 pdx-profiling -m "GDP and Wages"    # only one mod's locations
+pdx-profiling --playset Unified     # dump taken under a playset that is not active now
 pdx-profiling compare old.csv new.csv
 pdx-profiling compare profiling_roots.1 profiling_roots   # last run vs this one
 ```
@@ -71,7 +72,7 @@ effect cost, including everything inside it?"
 **ms/mo (milliseconds per month).** The month count comes from the vanilla
 `earthquake_location_pulse` on_action in `common/on_action/location_pulses.txt`,
 which the engine fires once per game month in every run. The tool finds its
-line in the copy the game ran: a deployed mod's copy first, then vanilla under
+line in the copy the game ran: a loaded mod's copy first, then vanilla under
 `PDX_GAME_ROOT`. `--months-from FILE:LINE` names another once-a-month line.
 Tables then show self time for one game month, so dumps of different lengths
 compare directly.
@@ -84,28 +85,31 @@ mismatches. Per-definition `runs` and `us/run` values from drifted files are
 marked with `*` to flag them as unreliable. File-level totals are unaffected.
 
 Vanilla is never labelled, because the game ships its script inside archives
-and there is no line on disk to read. Note also that ownership comes from what
-is *deployed*, not what is *enabled*: a path shipped by a mod you have turned
-off is really vanilla running, and it will be labelled with that mod's name.
-Use `-m` to scope the breakdown to the mod you actually care about.
+and there is no line on disk to read. Mod lines are read from the copy the
+playset loaded, so another mod's override of the same file is never read.
 
 ## Ownership
 
+Rows are attributed only to the mods the game loaded: the enabled mods of a
+playset, read from `playsets.json` next to the mod folder. The default is the
+active playset. A dump taken under another playset needs `--playset NAME`,
+since the active one may have changed since. Local and Workshop mods both
+work, at the paths the playset records.
+
 The profiler writes paths with the domain stripped:
-`common/scripted_effects/x.txt` really lives at `<mod>/in_game/common/...`. The
-tool walks the deployed mod roots (not `.dev-mods`, which is what you edit
-rather than what the game loaded) and matches paths against them. Anything
-unclaimed is vanilla.
+`common/scripted_effects/x.txt` really lives at `<mod>/in_game/common/...`
+(or `main_menu/`, `loading_screen/`). The tool walks those folders of each
+loaded mod and matches paths against them. Anything unclaimed is vanilla.
+
+When several loaded mods ship the same path, the last one in load order is
+the copy that ran, and it gets the time. Every loaded mod gets a row in the
+owner table, even at zero. A note under the table names the profiled files a
+mod ships over a vanilla file of the same path.
 
 The walk takes a few seconds, so it is cached for an hour under
-`~/.cache/pdx-profiling/`. Pass `--refresh` after adding or deploying a mod,
-or `--no-owners` to skip attribution entirely.
-
-When several enabled mods ship the same path, only the last one in load order
-actually ran, and the dump does not record which. Those files are listed in
-their own section and counted against every claimant, so the owner percentages
-can add up to more than 100. That is deliberate: an inflated number you can see
-beats a confident one that is wrong.
+`~/.cache/pdx-profiling/`, one file per playset mod list, so switching
+playsets never reads another playset's index. Pass `--refresh` after adding
+files to a mod, or `--no-owners` to skip attribution entirely.
 
 ## Comparing two dumps
 
@@ -117,6 +121,9 @@ beats a confident one that is wrong.
 - **Per call**, in us/call, for lines that ran at least `--min-calls` times
   (default 100) in both dumps. A rare event has a noisy per-call cost, so the
   floor keeps one-off calls out of this list.
+
+Give `--playset` twice when the dumps were taken under different playsets
+(`compare a.csv b.csv --playset SUL --playset Unified`); once applies to both.
 
 When a dump has no month count, the per-month views are skipped and the
 report says which dump is missing it. The same save and the same game dates
@@ -134,6 +141,7 @@ still give the cleanest comparison.
 | `--min-delta US` | `compare`: ignore per-call changes below this many us/call (default 0.01) |
 | `--min-calls N` | `compare`: per-call lists skip lines with fewer than N calls in a dump (default 100) |
 | `--min-ms MS` | `compare`: ignore per-month changes below this many ms (default 0.01) |
+| `-p, --playset NAME` | Attribute to this playset's mods in its load order (default: the active playset). `compare`: twice for before, after |
 | `--refresh` | Rebuild the mod ownership index |
 | `--no-owners` | Skip attribution |
 | `--no-source` | Skip reading mod script off disk, dropping the work and system breakdowns |
