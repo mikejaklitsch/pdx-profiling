@@ -36,13 +36,14 @@ import re
 import shutil
 import sys
 import time
-from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from pdx_utilities.engine_lines import (code_lines, definitions,
+                                        engine_line_map, uses_code_lines)
 from pdx_utilities.scanner import split_line
-from pdx_utilities.script_parser import parse, tokenize
+from pdx_utilities.script_parser import tokenize
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -269,12 +270,10 @@ def owners_of(path, index):
 # work and system breakdowns are about the mods.
 # ---------------------------------------------------------------------------
 
-# Inside the definitions in these folders, the engine numbers lines from the
-# definition's own line counting only lines that hold code: full-line comments
-# and blank lines are skipped. It likely keeps these bodies as comment-stripped
-# text for $param$ expansion. Checked against loose vanilla files: every other
-# folder's rows line up with the file as it is.
-CODE_LINE_FOLDERS = ("common/scripted_effects/", "common/scripted_triggers/")
+# Inside the definitions in common/scripted_effects and common/scripted_triggers
+# the engine numbers lines from the definition's own line counting only code
+# lines (pdx_utilities.engine_lines). Checked against loose vanilla files:
+# every other folder's rows line up with the file as it is.
 
 
 def script_file(path, owner, roots):
@@ -306,18 +305,8 @@ class Script:
     def __init__(self, text):
         self.lines = text.split("\n")
         self.tokens = tokenize(text)
-        starts = [0] + [m.end() for m in re.finditer("\n", text)]
-        try:
-            nodes = parse(self.tokens, text, strict=False, positions=True)
-        except ValueError:
-            nodes = []
-        self.definitions = [
-            (node.get("key"), bisect_right(starts, node["_start"]),
-             bisect_right(starts, node["_end"] - 1))
-            for node in nodes
-            if node.get("type") == "node" and isinstance(node.get("val"), list)]
-        self.code_lines = sorted({t["line"] for t in self.tokens
-                                  if t["type"] != "comment"})
+        self.definitions = definitions(text, self.tokens)
+        self.code_lines = code_lines(self.tokens)
 
     @classmethod
     def read(cls, file):
@@ -329,26 +318,16 @@ class Script:
             return None
 
     def engine_line_map(self):
-        """{dump line: file line} for the code-line numbering of CODE_LINE_FOLDERS.
-
-        The k-th code line of a definition is reported as its first line + k.
-        The map stops at the definition's closing brace; lines outside every
-        definition keep their own number.
-        """
-        remap = {}
-        for _name, first, last in self.definitions:
-            lo = bisect_left(self.code_lines, first)
-            hi = bisect_right(self.code_lines, last)
-            for k, real in enumerate(self.code_lines[lo:hi]):
-                remap[first + k] = real
-        return remap
+        """{dump line: file line} for the code-line numbering (see
+        pdx_utilities.engine_lines)."""
+        return engine_line_map(self.definitions, self.code_lines)
 
 
 def remap_engine_lines(entries, roots):
-    """Move dump lines in CODE_LINE_FOLDERS files onto the real file lines."""
+    """Move dump lines in code-line folders onto the real file lines."""
     maps = {}
     for e in entries:
-        if not e.path.startswith(CODE_LINE_FOLDERS):
+        if not uses_code_lines(e.path):
             continue
         if e.path not in maps:
             script = Script.read(script_file(e.path, e.owners[0], roots))
@@ -467,7 +446,7 @@ class SourceIndex:
 
         A trigger, effect, or script_value row that resolves to a line with no
         code on it means the dump's line numbers have drifted from the file on
-        disk. Line numbers in CODE_LINE_FOLDERS were remapped at load, so a
+        disk. Line numbers in code-line folders were remapped at load, so a
         hit there is real drift too. We record it but do not fix the offset.
         """
         if entry.kind not in ("trigger", "effect", "script_value",
