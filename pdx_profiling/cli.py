@@ -28,7 +28,6 @@ Exit codes: 0 = report produced, 2 = tool failure.
 """
 
 import argparse
-import csv
 import hashlib
 import json
 import os
@@ -41,7 +40,8 @@ from datetime import datetime
 from pathlib import Path
 
 from pdx_utilities.engine_lines import (code_lines, definitions,
-                                        engine_line_map, uses_code_lines)
+                                        engine_line_map, iter_dump,
+                                        uses_code_lines)
 from pdx_utilities.scanner import split_line
 from pdx_utilities.script_parser import tokenize
 
@@ -71,15 +71,9 @@ MONTH_PULSE_PATH = "common/on_action/location_pulses.txt"
 MONTH_PULSE_NAME = "earthquake_location_pulse"
 MONTH_PULSE_LINE = 23
 
-# Columns the game writes. Average Time (Inclusive/Exclusive) are rounded to
-# three decimals in the dump, so they read as 0 for nearly every row; we
-# recompute per-call cost from Self Time / Call Count instead.
-COL_LOCATION = "File Location"
-COL_BOTTLENECK = "Bottleneck Time"
-COL_CALLS = "Call Count"
-COL_MAX = "Max Time"
-COL_SELF = "Self Time"
-COL_TOTAL = "Total Time"
+# The dump is read by pdx_utilities.engine_lines.iter_dump. Average Time
+# (Inclusive/Exclusive) are rounded to three decimals in the dump, so they read
+# as 0 for nearly every row; per-call cost is Self Time / Call Count instead.
 
 
 def load_config():
@@ -499,24 +493,6 @@ class SourceIndex:
 # Parsing
 # ---------------------------------------------------------------------------
 
-def to_float(text):
-    if not text:
-        return 0.0
-    try:
-        return float(text.strip().replace(",", "."))
-    except ValueError:
-        return 0.0
-
-
-def to_int(text):
-    if not text:
-        return 0
-    try:
-        return int(float(text.strip().replace(",", ".")))
-    except ValueError:
-        return 0
-
-
 class Entry:
     """One script location, with every call-tree root for it folded together.
 
@@ -558,34 +534,21 @@ def parse_csv(path):
     entries = {}
     rows = 0
     unparsed = 0
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f, delimiter=";")
-        if not reader.fieldnames or COL_LOCATION not in reader.fieldnames:
-            raise ValueError(
-                "not a profiling dump: expected a ';'-delimited header with a "
-                "'%s' column" % COL_LOCATION)
-        for row in reader:
-            location = (row.get(COL_LOCATION) or "").strip()
-            if not location:
-                continue
-            rows += 1
-            if " @ " not in location:
-                unparsed += 1
-                continue
-            kind, rest = location.split(" @ ", 1)
-            path_part, _, line = rest.rpartition(":")
-            if not path_part:
-                path_part, line = rest, "?"
-            key = (kind, path_part, line)
-            entry = entries.get(key)
-            if entry is None:
-                entry = entries[key] = Entry(kind, path_part, line)
-            entry.roots += 1
-            entry.calls += to_int(row.get(COL_CALLS))
-            entry.self_time += to_float(row.get(COL_SELF))
-            entry.total_time += to_float(row.get(COL_TOTAL))
-            entry.bottleneck += to_float(row.get(COL_BOTTLENECK))
-            entry.max_time = max(entry.max_time, to_float(row.get(COL_MAX)))
+    for row in iter_dump(path):
+        rows += 1
+        if not row.path:
+            unparsed += 1
+            continue
+        key = (row.kind, row.path, row.line)
+        entry = entries.get(key)
+        if entry is None:
+            entry = entries[key] = Entry(row.kind, row.path, row.line)
+        entry.roots += 1
+        entry.calls += row.calls
+        entry.self_time += row.self_time
+        entry.total_time += row.total_time
+        entry.bottleneck += row.bottleneck
+        entry.max_time = max(entry.max_time, row.max_time)
     return list(entries.values()), rows, unparsed
 
 
