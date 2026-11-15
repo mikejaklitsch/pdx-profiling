@@ -39,6 +39,9 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from pdx_utilities.dumps import (LIVE_DUMP, DumpNotFound, find_dumps,
+                                 read_config, resolve_dump as locate_dump,
+                                 resolve_logs_dir)
 from pdx_utilities.engine_lines import (code_lines, definitions,
                                         engine_line_map, iter_dump,
                                         uses_code_lines)
@@ -49,12 +52,8 @@ from pdx_utilities.script_parser import tokenize
 # Configuration
 # ---------------------------------------------------------------------------
 
-DEFAULT_LOGS_DIR = Path(
-    "/mnt/c/Users/Mjaklitsch/Documents/Paradox Interactive/Europa Universalis V/logs")
 DEFAULT_MOD_DIR = Path(
     "/mnt/c/Users/Mjaklitsch/Documents/Paradox Interactive/Europa Universalis V/mod")
-LOGS_CONFIG_PATH = Path.home() / ".config" / "pdx-logs.json"
-CONFIG_PATH = Path.home() / ".config" / "pdx-profiling.json"
 CACHE_DIR = Path.home() / ".cache" / "pdx-profiling"
 CACHE_TTL_SECONDS = 3600
 
@@ -76,28 +75,9 @@ MONTH_PULSE_LINE = 23
 # as 0 for nearly every row; per-call cost is Self Time / Call Count instead.
 
 
-def load_config():
-    cfg = {"logs_dir": None, "mod_dir": None}
-    for path in (LOGS_CONFIG_PATH, CONFIG_PATH):
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if data.get("logs_dir"):
-            cfg["logs_dir"] = str(data["logs_dir"])
-        if data.get("mod_dir"):
-            cfg["mod_dir"] = str(data["mod_dir"])
-    return cfg
-
-
-def resolve_logs_dir(cfg):
-    env = os.environ.get("PDX_LOG_DIR")
-    if env:
-        return Path(env)
-    if cfg.get("logs_dir"):
-        return Path(cfg["logs_dir"])
-    return DEFAULT_LOGS_DIR
+# The logs folder and the profiler dumps in it are found by
+# pdx_utilities.dumps (shared with pdx-nav), which also reads the config files
+# (~/.config/pdx-logs.json, then ~/.config/pdx-profiling.json).
 
 
 def resolve_mod_dir(cfg):
@@ -1265,7 +1245,6 @@ def fail(message):
 # archived before the next dump is gone. Keep the live file plus five
 # generations behind it, oldest dropped, the way the game rotates error.log.
 
-LIVE_DUMP = "profiling_roots.csv"
 ARCHIVE_SLOTS = 5
 # The game also writes a smaller profiling.csv with the same columns. It holds
 # a fraction of the rows and nothing reads it, so rotation clears it out.
@@ -1346,34 +1325,12 @@ def rotate_dumps(logs_dir):
     return note
 
 
-def find_dumps(logs_dir):
-    if not logs_dir.is_dir():
-        return []
-    found = [p for p in logs_dir.glob("*.csv") if "profiling" in p.name.lower()]
-    return sorted(found, key=lambda p: -p.stat().st_mtime)
-
-
 def resolve_dump(arg, logs_dir):
     """Accept a path, a bare name, or nothing (newest dump in the log dir)."""
-    if arg:
-        candidate = Path(arg)
-        if candidate.is_file():
-            return candidate
-        for name in (arg, arg + ".csv"):
-            candidate = logs_dir / name
-            if candidate.is_file():
-                return candidate
-        fail("no such profiling dump: %s" % arg)
-    # The freshest archive shares its mtime with the live dump, so name the
-    # live one outright rather than letting the sort pick between them.
-    live = logs_dir / LIVE_DUMP
-    if live.is_file():
-        return live
-    dumps = find_dumps(logs_dir)
-    if not dumps:
-        fail("no profiling CSV in %s\n"
-             "Dump one from the in-game console first." % logs_dir)
-    return dumps[0]
+    try:
+        return locate_dump(arg, logs_dir)
+    except DumpNotFound as exc:
+        fail(str(exc))
 
 
 def load(path, index, playset=None):
@@ -1441,7 +1398,7 @@ def main(argv=None):
                         help="Emit JSON instead of the text report")
     args = parser.parse_args(argv)
 
-    cfg = load_config()
+    cfg = read_config()
     logs_dir = resolve_logs_dir(cfg)
     mod_dir = resolve_mod_dir(cfg)
 
