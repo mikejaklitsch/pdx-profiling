@@ -10,6 +10,13 @@ Commands:
     pdx-profiling compare A B      diff two dumps (before/after an optimization)
     pdx-profiling list             show available profiling CSVs
 
+Each row's Bottleneck Time / Total Time splits its self time into blocking
+(the row ran serially on the main thread), parallel (worker threads shared
+it) and uncertain (too small or too mixed to tell). Parallel work does not
+slow the game. So every ranked section, the compare lists and the --json
+hotspots rank by blocking time, and show blocking, uncertain and all-thread
+self time side by side. --all-threads ranks by all-thread self time.
+
 Every run archives the live dump as profiling_roots.1.csv, shifting older
 copies down to .5 and dropping anything past that, so the previous run is
 still there to compare against after the game overwrites the live file.
@@ -18,6 +25,10 @@ Ownership:
     -p, --playset NAME             attribute rows to this playset's mods, in its
                                    load order (default: the active playset);
                                    compare takes it twice (before, after)
+
+Ranking:
+    --all-threads                  rank and compare by all-thread self time,
+                                   not blocking time
 
 Filters:
     -k, --kind SUBSTR              only entries whose kind contains SUBSTR
@@ -39,14 +50,17 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from pdx_utilities.dumps import (LIVE_DUMP, DumpNotFound, find_dumps,
-                                 read_config, resolve_dump as locate_dump,
-                                 resolve_logs_dir)
+from pdx_utilities.dumps import (BLOCKING, LIVE_DUMP, UNCERTAIN, DumpNotFound,
+                                 find_dumps, read_config,
+                                 resolve_dump as locate_dump, resolve_logs_dir,
+                                 thread_class)
 from pdx_utilities.engine_lines import (code_lines, definitions,
                                         engine_line_map, iter_dump,
                                         uses_code_lines)
 from pdx_utilities.scanner import split_line
 from pdx_utilities.script_parser import tokenize
+
+from pdx_profiling import overhead as profiler_overhead
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -473,16 +487,26 @@ class SourceIndex:
 # Parsing
 # ---------------------------------------------------------------------------
 
+# Blocking time: pdx_utilities.dumps.thread_class classes each dump row as
+# blocking (serial on the main thread), parallel or uncertain, from its
+# Bottleneck Time / Total Time. pdx-nav uses the same rule.
+
+
 class Entry:
     """One script location, with every call-tree root for it folded together.
 
     The dump lists a location once per root it was reached from, so the same
     line can appear twenty times. Counts and times add up across those rows;
-    the worst single call is the largest of them.
+    the worst single call is the largest of them. Each row is classed as
+    blocking, parallel or uncertain before the fold. Its self time goes to
+    blocking_self or uncertain_self to match, and its total time goes to
+    blocking_total or uncertain_total.
     """
 
     __slots__ = ("kind", "path", "line", "calls", "self_time", "total_time",
-                 "bottleneck", "max_time", "roots", "owners")
+                 "bottleneck", "max_time", "roots", "owners",
+                 "blocking_self", "uncertain_self", "blocking_total",
+                 "uncertain_total", "raw_self", "child_calls")
 
     def __init__(self, kind, path, line):
         self.kind = kind
@@ -495,6 +519,12 @@ class Entry:
         self.max_time = 0.0
         self.roots = 0
         self.owners = [VANILLA]
+        self.blocking_self = 0.0
+        self.uncertain_self = 0.0
+        self.blocking_total = 0.0
+        self.uncertain_total = 0.0
+        self.raw_self = 0.0
+        self.child_calls = 0.0
 
     @property
     def location(self):
@@ -507,6 +537,10 @@ class Entry:
     @property
     def us_per_call(self):
         return (self.self_time / self.calls) * 1e6 if self.calls else 0.0
+
+    @property
+    def blocking_us_per_call(self):
+        return (self.blocking_self / self.calls) * 1e6 if self.calls else 0.0
 
 
 def parse_csv(path):
@@ -529,6 +563,13 @@ def parse_csv(path):
         entry.total_time += row.total_time
         entry.bottleneck += row.bottleneck
         entry.max_time = max(entry.max_time, row.max_time)
+        cls = thread_class(row.kind, row.bottleneck, row.total_time)
+        if cls == BLOCKING:
+            entry.blocking_self += row.self_time
+            entry.blocking_total += row.total_time
+        elif cls == UNCERTAIN:
+            entry.uncertain_self += row.self_time
+            entry.uncertain_total += row.total_time
     return list(entries.values()), rows, unparsed
 
 
@@ -591,6 +632,61 @@ def print_table(rows, headers, aligns, out):
     out.append(render(headers))
     for row in rows:
         out.append(render(row))
+
+
+# ---------------------------------------------------------------------------
+# Ranking
+#
+# Parallel rows (building max_level values, allow triggers, auto_modifiers)
+# run on worker threads and do not slow the game. So the ranked sections sort
+# by blocking time by default. --all-threads sorts by the time of all threads.
+# A split is [blocking, uncertain, all threads] for one group of entries.
+# ---------------------------------------------------------------------------
+
+class Rank:
+    """The time measure that the ranked sections sort by."""
+
+    def __init__(self, all_threads=False):
+        self.all_threads = all_threads
+        self.name = "all-thread" if all_threads else "blocking"
+        self.title = self.name.upper()
+
+    def self_of(self, e):
+        return e.self_time if self.all_threads else e.blocking_self
+
+    def total_of(self, e):
+        return e.total_time if self.all_threads else e.blocking_total
+
+    def us_per_call(self, e):
+        return e.us_per_call if self.all_threads else e.blocking_us_per_call
+
+    def of_split(self, split):
+        return split[2] if self.all_threads else split[0]
+
+
+def add_split(split, e):
+    split[0] += e.blocking_self
+    split[1] += e.uncertain_self
+    split[2] += e.self_time
+
+
+def split_headers(rank, months=None):
+    """Headers and alignments for the columns that split_cells writes."""
+    headers = ["blocking", "uncertain", "self", "%"]
+    if months:
+        headers += ["blk ms/mo", "ms/mo"]
+    return headers, [">"] * len(headers)
+
+
+def split_cells(rank, blocking, uncertain, self_time, whole, months=None):
+    """Blocking, uncertain and all-thread self time, the ranked time's share of
+    whole, and the per-month blocking and all-thread times."""
+    cells = [fmt_time(blocking), fmt_time(uncertain), fmt_time(self_time),
+             fmt_pct(rank.of_split((blocking, uncertain, self_time)), whole)]
+    if months:
+        cells += [fmt_ms_per_month(blocking, months),
+                  fmt_ms_per_month(self_time, months)]
+    return cells
 
 
 # ---------------------------------------------------------------------------
@@ -660,6 +756,7 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
     total_calls = sum(e.calls for e in entries)
     files = {e.path for e in entries}
     months, months_source = detect_months(entries, args.months_from, pulse_line)
+    rank = Rank(args.all_threads)
     out = []
 
     stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
@@ -676,21 +773,49 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
                % (fmt_int(rows), fmt_int(len(entries)), fmt_int(len(files))))
     out.append("Script self time: %s across %s calls"
                % (fmt_time(total_self), fmt_int(total_calls)))
+    total_raw = sum(e.raw_self for e in entries)
+    if total_raw > total_self:
+        out.append("  Profiler overhead removed: %s of %s dump self time (%s)."
+                   % (fmt_time(total_raw - total_self), fmt_time(total_raw),
+                      fmt_pct(total_raw - total_self, total_raw)))
+        out.append("  Calibrated from this dump: %.1f ns per call, %.1f ns per child call."
+                   % (PROFILER_COSTS[0] * 1e9, PROFILER_COSTS[1] * 1e9))
+        out.append("  Every self time below is script time. --raw shows the dump's.")
+    total_blocking = sum(e.blocking_self for e in entries)
+    total_uncertain = sum(e.uncertain_self for e in entries)
+    out.append("Blocking self time: %s (%s), uncertain %s (%s)"
+               % (fmt_time(total_blocking), fmt_pct(total_blocking, total_self),
+                  fmt_time(total_uncertain), fmt_pct(total_uncertain, total_self)))
+    if months:
+        out.append("Per month: %s ms self, %s ms blocking, %s ms uncertain"
+                   % tuple(fmt_ms_per_month(t, months) for t in
+                           (total_self, total_blocking, total_uncertain)))
+    out.append("  Blocking: rows that ran serially on the main thread. Uncertain:"
+               " rows too small")
+    out.append("  or too mixed to tell. Profiler ms read high; rank with them,"
+               " not as wall time.")
+    if rank.all_threads:
+        out.append("Ranked by all-thread self time (--all-threads). Parallel rows"
+                   " count in full.")
+    else:
+        out.append("Ranked by blocking time. --all-threads ranks by the time of"
+                   " all threads.")
     if unparsed:
         out.append("Unparsed rows: %s" % fmt_int(unparsed))
 
-    by_kind_self = defaultdict(float)
+    by_kind = defaultdict(float)
     for e in entries:
-        by_kind_self[e.kind] += e.self_time
-    kind_parts = sorted(by_kind_self.items(), key=lambda kv: -kv[1])
-    top_kinds = [(k, v) for k, v in kind_parts if v / total_self >= 0.005]
-    rest = sum(v for k, v in kind_parts if v / total_self < 0.005)
-    kind_summary = ", ".join("%s %s" % (fmt_pct(v, total_self), k)
+        by_kind[e.kind] += rank.self_of(e)
+    kind_whole = sum(by_kind.values())
+    kind_parts = sorted(by_kind.items(), key=lambda kv: -kv[1])
+    top_kinds = [(k, v) for k, v in kind_parts if v >= 0.005 * kind_whole]
+    rest = sum(v for k, v in kind_parts if v < 0.005 * kind_whole)
+    kind_summary = ", ".join("%s %s" % (fmt_pct(v, kind_whole), k)
                              for k, v in top_kinds)
     if rest > 0:
-        kind_summary += ", %s other" % fmt_pct(rest, total_self)
+        kind_summary += ", %s other" % fmt_pct(rest, kind_whole)
     if kind_summary:
-        out.append("By kind: %s" % kind_summary)
+        out.append("By kind (%s): %s" % (rank.name, kind_summary))
 
     if total_self <= 0:
         out.append("")
@@ -702,6 +827,8 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
     by_owner_self = defaultdict(float)
     by_owner_calls = defaultdict(int)
     by_owner_files = defaultdict(set)
+    by_owner_blocking = defaultdict(float)
+    by_owner_uncertain = defaultdict(float)
     # Every loaded mod gets a row, so one that cost nothing shows as zero.
     for name, _ in (playset.mods if playset else ()):
         by_owner_self[name] += 0.0
@@ -710,11 +837,14 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
         by_owner_self[owner] += e.self_time
         by_owner_calls[owner] += e.calls
         by_owner_files[owner].add(e.path)
+        by_owner_blocking[owner] += e.blocking_self
+        by_owner_uncertain[owner] += e.uncertain_self
 
     out.append("")
     out.append("SELF TIME BY OWNER")
     table = []
-    for owner in sorted(by_owner_self, key=lambda o: -by_owner_self[o]):
+    owner_rank = by_owner_self if rank.all_threads else by_owner_blocking
+    for owner in sorted(by_owner_self, key=lambda o: -owner_rank[o]):
         row = [
             short_owner(owner, 44),
             fmt_time(by_owner_self[owner]),
@@ -724,12 +854,24 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
         ]
         if months:
             row.append(fmt_ms_per_month(by_owner_self[owner], months))
+        # The share columns are of the dump's total blocking and uncertain.
+        for part, whole in ((by_owner_blocking[owner], total_blocking),
+                            (by_owner_uncertain[owner], total_uncertain)):
+            row += [fmt_time(part), fmt_pct(part, whole)]
+            if months:
+                row.append(fmt_ms_per_month(part, months))
         table.append(row)
     headers = ["owner", "self", "%", "calls", "files"]
     aligns = ["<", ">", ">", ">", ">"]
     if months:
         headers.append("ms/mo")
         aligns.append(">")
+    for name, short in (("blocking", "blk"), ("uncertain", "unc")):
+        headers += [name, short + " %"]
+        aligns += [">", ">"]
+        if months:
+            headers.append(short + " ms/mo")
+            aligns.append(">")
     print_table(table, headers, aligns, out)
     for mod, paths in sorted(vanilla_overrides(entries).items()):
         out.append("  %s replaces %d vanilla file%s: %s"
@@ -770,67 +912,60 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
         return "\n".join(out)
 
     top = args.top
+    # The share columns are of the ranked time across the filtered scope.
+    rank_self = sum(rank.self_of(e) for e in scope)
 
     # --- hotspots ----------------------------------------------------------
     out.append("")
-    out.append("TOP %d BY SELF TIME  (time spent on this line itself)" % top)
+    out.append("TOP %d BY %s SELF TIME  (time spent on this line itself)"
+               % (top, rank.title))
+    headers, aligns = split_headers(rank)
     table = []
-    for e in sorted(scope, key=lambda e: -e.self_time)[:top]:
-        table.append([
-            fmt_time(e.self_time),
-            fmt_pct(e.self_time, total_self),
+    for e in sorted(scope, key=lambda e: -rank.self_of(e))[:top]:
+        table.append(split_cells(rank, e.blocking_self, e.uncertain_self,
+                                 e.self_time, rank_self) + [
             fmt_int(e.calls),
-            "%.2f" % e.us_per_call,
+            "%.2f" % rank.us_per_call(e),
             e.kind,
             e.location,
             short_owner(e.owner_label),
         ])
-    print_table(table, ["self", "%", "calls", "us/call", "kind", "location", "owner"],
-                [">", ">", ">", ">", "<", "<", "<"], out)
+    print_table(table, headers + ["calls", "blk us/call" if not rank.all_threads
+                                  else "us/call", "kind", "location", "owner"],
+                aligns + [">", ">", "<", "<", "<"], out)
 
     # --- files -------------------------------------------------------------
-    by_file_self = defaultdict(float)
+    by_file = defaultdict(lambda: [0.0, 0.0, 0.0])
     by_file_calls = defaultdict(int)
     by_file_owner = {}
     for e in scope:
-        by_file_self[e.path] += e.self_time
+        add_split(by_file[e.path], e)
         by_file_calls[e.path] += e.calls
         by_file_owner[e.path] = e.owner_label
     out.append("")
-    out.append("TOP %d FILES BY SELF TIME" % top)
+    out.append("TOP %d FILES BY %s SELF TIME" % (top, rank.title))
+    headers, aligns = split_headers(rank, months)
     table = []
-    for path_name in sorted(by_file_self, key=lambda p: -by_file_self[p])[:top]:
-        row = [
-            fmt_time(by_file_self[path_name]),
-            fmt_pct(by_file_self[path_name], total_self),
+    for path_name in sorted(by_file, key=lambda p: -rank.of_split(by_file[p]))[:top]:
+        table.append(split_cells(rank, *by_file[path_name], rank_self, months) + [
             fmt_int(by_file_calls[path_name]),
             path_name,
             short_owner(by_file_owner[path_name]),
-        ]
-        if months:
-            row.insert(3, fmt_ms_per_month(by_file_self[path_name], months))
-        table.append(row)
-    file_headers = ["self", "%", "calls"]
-    file_aligns = [">", ">", ">"]
-    if months:
-        file_headers.append("ms/mo")
-        file_aligns.append(">")
-    file_headers += ["file", "owner"]
-    file_aligns += ["<", "<"]
-    print_table(table, file_headers, file_aligns, out)
+        ])
+    print_table(table, headers + ["calls", "file", "owner"],
+                aligns + [">", "<", "<"], out)
 
     # --- what the work actually is -----------------------------------------
     if not args.no_source:
         sources = SourceIndex(playset.roots if playset else {})
-        work_self = defaultdict(float)
+        work_split = defaultdict(lambda: [0.0, 0.0, 0.0])
         work_calls = defaultdict(int)
-        system_self = defaultdict(float)
-        system_calls = defaultdict(int)
+        system_split = defaultdict(lambda: [0.0, 0.0, 0.0])
         system_work = defaultdict(lambda: defaultdict(float))
         # Track per-system definition-line entry for invocation counts
         # Key: system name, value: entry whose line is the definition line
         system_def_entry = {}
-        classified = 0.0
+        classified = [0.0, 0.0, 0.0]
 
         # Build a lookup of entries by (path, line) for definition-line matching
         entry_by_loc = {}
@@ -843,12 +978,11 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
             work, system = sources.classify(e)
             if work is None:
                 continue
-            classified += e.self_time
-            work_self[work] += e.self_time
+            add_split(classified, e)
+            add_split(work_split[work], e)
             work_calls[work] += e.calls
-            system_self[system] += e.self_time
-            system_calls[system] += e.calls
-            system_work[system][work] += e.self_time
+            add_split(system_split[system], e)
+            system_work[system][work] += rank.self_of(e)
             # Record the definition-line entry for this system
             if system and system not in system_def_entry:
                 parsed = sources._load(e.path, e.owners)
@@ -868,37 +1002,37 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
         # callee definition-line overhead. The mean call-line overhead
         # is the self time of all dispatch-classified rows divided by
         # the call count of those same rows.
-        dispatch_self = work_self.get("effect dispatch", 0.0)
+        dispatch_self = work_split["effect dispatch"][2] if "effect dispatch" in work_split else 0.0
         dispatch_calls = work_calls.get("effect dispatch", 0)
         dispatch_us = ((dispatch_self / dispatch_calls) * 1e6
                        if dispatch_calls else 0.0)
 
-        if work_self:
+        if work_split:
+            classified_rank = rank.of_split(classified)
             out.append("")
-            out.append("WHAT THE TIME GOES INTO  (mod script only, %s of it read back"
-                       " off disk)" % fmt_time(classified))
+            out.append("WHAT THE TIME GOES INTO  (mod script only, %s self, %s blocking,"
+                       " read back off disk)" % (fmt_time(classified[2]),
+                                                  fmt_time(classified[0])))
             if dispatch_calls:
                 out.append("  Mean scripted-effect call overhead: %.2f us/call"
                            " (%s self across %s call+definition lines)"
                            % (dispatch_us, fmt_time(dispatch_self),
                               fmt_int(dispatch_calls)))
+            headers, aligns = split_headers(rank)
             table = []
-            for work in sorted(work_self, key=lambda w: -work_self[w]):
+            for work in sorted(work_split, key=lambda w: -rank.of_split(work_split[w])):
                 calls = work_calls[work]
-                us = (work_self[work] / calls) * 1e6 if calls else 0
-                row = [
-                    fmt_time(work_self[work]),
-                    fmt_pct(work_self[work], classified),
-                    fmt_int(calls),
-                ]
+                us = (work_split[work][2] / calls) * 1e6 if calls else 0
+                row = split_cells(rank, *work_split[work], classified_rank)
+                row.append(fmt_int(calls))
                 if work == "effect dispatch":
                     row.append("%.2f us/call" % us)
                 else:
                     row.append("")
                 row.append(work)
                 table.append(row)
-            print_table(table, ["self", "%", "calls", "dispatch cost", "work"],
-                        [">", ">", ">", ">", "<"], out)
+            print_table(table, headers + ["calls", "dispatch cost", "work"],
+                        aligns + [">", ">", "<"], out)
             out.append("  Vanilla is left out: this breakdown covers mod script only.")
 
             # Drift warnings (change 3)
@@ -918,16 +1052,20 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
                     drifted_files.add(drift_path)
 
             out.append("")
-            out.append("TIME BY SYSTEM  (the definition the time sits inside)")
+            out.append("TIME BY SYSTEM  (the definition the time sits inside, by %s"
+                       " self time)" % rank.name)
+            headers, aligns = split_headers(rank, months)
             table = []
-            for system in sorted(system_self, key=lambda s: -system_self[s])[:top]:
+            for system in sorted(system_split,
+                                 key=lambda s: -rank.of_split(system_split[s]))[:top]:
+                ranked = rank.of_split(system_split[system])
                 parts = sorted(system_work[system].items(), key=lambda kv: -kv[1])
-                mix = ", ".join("%s %s" % (fmt_pct(v, system_self[system]), k)
-                                for k, v in parts[:3])
+                mix = ", ".join("%s %s" % (fmt_pct(v, ranked), k)
+                                for k, v in parts[:3] if v > 0)
                 # Change 2: use invocations from definition-line entry
                 def_e = system_def_entry.get(system)
                 runs = def_e.calls if def_e else 0
-                us_per_run = ((system_self[system] / runs) * 1e6
+                us_per_run = ((rank.of_split(system_split[system]) / runs) * 1e6
                               if runs else 0.0)
                 # Mark drifted definitions as unreliable
                 reliable = True
@@ -938,47 +1076,40 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
                 us_str = "%.1f" % us_per_run if runs else "?"
                 if not reliable:
                     runs_str += "*"
-                row = [
-                    fmt_time(system_self[system]),
-                    fmt_pct(system_self[system], classified),
-                    runs_str,
-                    us_str,
-                    system,
-                    mix,
-                ]
-                if months:
-                    row.insert(4, fmt_ms_per_month(system_self[system], months))
-                table.append(row)
-            sys_headers = ["self", "%", "runs", "us/run"]
-            sys_aligns = [">", ">", ">", ">"]
-            if months:
-                sys_headers.append("ms/mo")
-                sys_aligns.append(">")
-            sys_headers += ["system", "mostly"]
-            sys_aligns += ["<", "<"]
-            print_table(table, sys_headers, sys_aligns, out)
+                table.append(split_cells(rank, *system_split[system],
+                                         classified_rank, months)
+                             + [runs_str, us_str, system, mix])
+            print_table(table, headers + ["runs", "us/run", "system", "mostly"],
+                        aligns + [">", ">", "<", "<"], out)
             if drifted_files:
                 out.append("  * per-definition runs/us are unreliable: the dump's line "
                            "numbers have drifted from the file on disk.")
 
     # --- entry points ------------------------------------------------------
     out.append("")
-    out.append("TOP %d BY TOTAL TIME  (this line plus everything it calls)" % top)
+    out.append("TOP %d BY %s TOTAL TIME  (this line plus everything it calls)"
+               % (top, rank.title))
     table = []
-    for e in sorted(scope, key=lambda e: -e.total_time)[:top]:
+    for e in sorted(scope, key=lambda e: -rank.total_of(e))[:top]:
         table.append([
+            fmt_time(e.blocking_total),
+            fmt_time(e.uncertain_total),
             fmt_time(e.total_time),
+            fmt_time(e.blocking_self),
             fmt_time(e.self_time),
             fmt_int(e.calls),
             e.kind,
             e.location,
             short_owner(e.owner_label),
         ])
-    print_table(table, ["total", "self", "calls", "kind", "location", "owner"],
-                [">", ">", ">", "<", "<", "<"], out)
+    print_table(table, ["blocking", "uncertain", "total", "blk self", "self", "calls",
+                        "kind", "location", "owner"],
+                [">", ">", ">", ">", ">", ">", "<", "<", "<"], out)
     out.append("  Total time counts a caller and its callees both, so these")
-    out.append("  figures overlap and sum to %s against %s of real work."
-               % (fmt_time(total_inclusive), fmt_time(total_self)))
+    out.append("  figures overlap and sum to %s (%s blocking) against %s of real work."
+               % (fmt_time(total_inclusive),
+                  fmt_time(sum(e.blocking_total for e in entries)),
+                  fmt_time(total_self)))
     out.append("  Read this list as \"which system to attack\", then use self")
     out.append("  time to find the line inside it that costs the money.")
 
@@ -989,14 +1120,16 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
     for e in sorted(scope, key=lambda e: -e.calls)[:top]:
         table.append([
             fmt_int(e.calls),
+            fmt_time(e.blocking_self),
             fmt_time(e.self_time),
             "%.2f" % e.us_per_call,
             e.kind,
             e.location,
             short_owner(e.owner_label),
         ])
-    print_table(table, ["calls", "self", "us/call", "kind", "location", "owner"],
-                [">", ">", ">", "<", "<", "<"], out)
+    print_table(table, ["calls", "blocking", "self", "us/call", "kind", "location",
+                        "owner"],
+                [">", ">", ">", ">", "<", "<", "<"], out)
 
     # --- spikes ------------------------------------------------------------
     spikes = [e for e in scope if e.max_time >= args.spike]
@@ -1028,11 +1161,12 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
         yearly_calls = max((e.calls for e in yearly_on), default=0)
 
         if country_months > 0:
-            scope_self = sum(e.self_time for e in scope)
+            scope_self = sum(rank.self_of(e) for e in scope)
             yearly_paths = set()
             for e in yearly_on:
                 yearly_paths.add(e.path)
-            yearly_total = sum(e.self_time for e in scope if e.path in yearly_paths)
+            yearly_total = sum(rank.self_of(e) for e in scope
+                               if e.path in yearly_paths)
 
             avg = scope_self / country_months
             monthly_only = scope_self - yearly_total
@@ -1042,8 +1176,8 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
                 heavy = light + (yearly_total / yearly_calls)
 
             out.append("")
-            out.append("PER COUNTRY-MONTH COST  (%s ticks from %s)"
-                       % (fmt_int(country_months), pulse.location))
+            out.append("PER COUNTRY-MONTH COST  (%s self time, %s ticks from %s)"
+                       % (rank.name, fmt_int(country_months), pulse.location))
             out.append("  Average:      %s" % fmt_time(avg))
             out.append("  Light month:  %s  (monthly tick only)" % fmt_time(light))
             out.append("  Heavy month:  %s  (monthly + yearly)" % fmt_time(heavy))
@@ -1051,8 +1185,9 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
                 out.append("  Yearly adds:  %s per country (%s ticks)"
                            % (fmt_time(yearly_total / yearly_calls),
                               fmt_int(yearly_calls)))
-            out.append("  Events run in parallel; wall-clock cost is lower")
-            out.append("  than the self-time sum.")
+            if rank.all_threads:
+                out.append("  Events run in parallel; wall-clock cost is lower")
+                out.append("  than the self-time sum.")
 
     return "\n".join(out)
 
@@ -1060,27 +1195,52 @@ def build_report(path, entries, rows, unparsed, args, pulse_line=MONTH_PULSE_LIN
 def build_json(path, entries, rows, args, playset=None):
     total_self = sum(e.self_time for e in entries)
     by_owner = defaultdict(float)
+    blocking_by_owner = defaultdict(float)
+    uncertain_by_owner = defaultdict(float)
     for e in entries:
         for owner in e.owners:
             by_owner[owner] += e.self_time
-    ranked = sorted(entries, key=lambda e: -e.self_time)[:args.top]
+            blocking_by_owner[owner] += e.blocking_self
+            uncertain_by_owner[owner] += e.uncertain_self
+    rank = Rank(args.all_threads)
+    ranked = sorted(entries, key=lambda e: -rank.self_of(e))[:args.top]
+    owner_rank = by_owner if rank.all_threads else blocking_by_owner
+
+    def by_owner_dict(acc):
+        return {k: round(acc[k], 6)
+                for k in sorted(by_owner, key=lambda o: -owner_rank[o])}
+
     return json.dumps({
         "file": str(path),
         "playset": playset.name if playset else None,
         "rows": rows,
+        "ranked_by": "all_threads_self_time" if rank.all_threads
+                     else "blocking_self_time",
         "locations": len(entries),
         "total_self_time": round(total_self, 6),
+        "dump_self_time": round(sum(e.raw_self for e in entries), 6),
+        "profiler_costs_ns": [round(x * 1e9, 1) for x in PROFILER_COSTS],
+        "blocking_self_time": round(sum(e.blocking_self for e in entries), 6),
+        "uncertain_self_time": round(sum(e.uncertain_self for e in entries), 6),
         "total_calls": sum(e.calls for e in entries),
-        "self_time_by_owner": {k: round(v, 6) for k, v in
-                               sorted(by_owner.items(), key=lambda kv: -kv[1])},
+        "self_time_by_owner": by_owner_dict(by_owner),
+        "blocking_self_time_by_owner": by_owner_dict(blocking_by_owner),
+        "uncertain_self_time_by_owner": by_owner_dict(uncertain_by_owner),
         "hotspots": [{
             "kind": e.kind,
             "location": e.location,
             "owners": e.owners,
             "self_time": round(e.self_time, 6),
+            "dump_self_time": round(e.raw_self, 6),
+            "child_calls": round(e.child_calls),
+            "blocking_self_time": round(e.blocking_self, 6),
+            "uncertain_self_time": round(e.uncertain_self, 6),
             "total_time": round(e.total_time, 6),
+            "blocking_total_time": round(e.blocking_total, 6),
+            "uncertain_total_time": round(e.uncertain_total, 6),
             "calls": e.calls,
             "us_per_call": round(e.us_per_call, 3),
+            "blocking_us_per_call": round(e.blocking_us_per_call, 3),
             "max_time": round(e.max_time, 6),
         } for e in ranked],
     }, indent=2)
@@ -1116,7 +1276,10 @@ def build_compare(path_a, entries_a, path_b, entries_b, args,
     Dumps of different lengths compare by self time per game month, per file
     and per line. The per-call lists skip rare locations: an event that fired
     a few times has a noisy per-call cost and says little about the change.
+    The lists diff blocking self time, or all-thread self time with
+    --all-threads.
     """
+    rank = Rank(args.all_threads)
     if args.kind:
         needle = args.kind.lower()
         entries_a = [e for e in entries_a if needle in e.kind.lower()]
@@ -1127,6 +1290,10 @@ def build_compare(path_a, entries_a, path_b, entries_b, args,
     b = {(e.kind, e.location): e for e in entries_b}
     self_a = sum(e.self_time for e in entries_a)
     self_b = sum(e.self_time for e in entries_b)
+    blocking_a = sum(e.blocking_self for e in entries_a)
+    blocking_b = sum(e.blocking_self for e in entries_b)
+    uncertain_a = sum(e.uncertain_self for e in entries_a)
+    uncertain_b = sum(e.uncertain_self for e in entries_b)
     calls_a = sum(e.calls for e in entries_a)
     calls_b = sum(e.calls for e in entries_b)
     owner_of = {}
@@ -1144,6 +1311,12 @@ def build_compare(path_a, entries_a, path_b, entries_b, args,
     out.append("")
     out.append("Self time: %s -> %s  (%+.1f%%)"
                % (fmt_time(self_a), fmt_time(self_b), pct(self_a, self_b)))
+    out.append("Blocking:  %s -> %s  (%+.1f%%)"
+               % (fmt_time(blocking_a), fmt_time(blocking_b),
+                  pct(blocking_a, blocking_b)))
+    out.append("Uncertain: %s -> %s  (%+.1f%%)"
+               % (fmt_time(uncertain_a), fmt_time(uncertain_b),
+                  pct(uncertain_a, uncertain_b)))
     out.append("Calls:     %s -> %s  (%+.1f%%)"
                % (fmt_int(calls_a), fmt_int(calls_b), pct(calls_a, calls_b)))
 
@@ -1155,12 +1328,18 @@ def build_compare(path_a, entries_a, path_b, entries_b, args,
                    % (fmt_int(months_a), fmt_int(months_b),
                       source_a if source_a == source_b else "%s, %s" % (source_a, source_b)))
         out.append("Per month: %.1f ms -> %.1f ms  (%+.1f%%)" % (per_a, per_b, pct(per_a, per_b)))
+        for label, part_a, part_b in (("Blocking", blocking_a, blocking_b),
+                                      ("Uncertain", uncertain_a, uncertain_b)):
+            ms_a = part_a * 1000.0 / months_a
+            ms_b = part_b * 1000.0 / months_b
+            out.append("%s per month: %.1f ms -> %.1f ms  (%+.1f ms, %+.1f%%)"
+                       % (label, ms_a, ms_b, ms_b - ms_a, pct(ms_a, ms_b)))
 
         def fold(entries, key_fn):
             acc = defaultdict(lambda: [0.0, 0])
             for e in entries:
                 slot = acc[key_fn(e)]
-                slot[0] += e.self_time
+                slot[0] += rank.self_of(e)
                 slot[1] += e.calls
             return {k: tuple(v) for k, v in acc.items()}
 
@@ -1176,7 +1355,8 @@ def build_compare(path_a, entries_a, path_b, entries_b, args,
             better = sorted((r for r in rows if r[0] < 0), key=lambda r: r[0])[:top]
             for title, group in (("REGRESSED", worse), ("IMPROVED", better)):
                 out.append("")
-                out.append("%s BY %s  (self ms per game month)" % (title, label))
+                out.append("%s BY %s  (%s self ms per game month)"
+                           % (title, label, rank.name))
                 table = []
                 for delta, ms_before, ms_after, c_before, c_after, key in group:
                     where, owner = describe(key)
@@ -1203,7 +1383,7 @@ def build_compare(path_a, entries_a, path_b, entries_b, args,
         # per-month sections show it.
         if ea is None or eb is None or min(ea.calls, eb.calls) < min_calls:
             continue
-        us_before, us_after = ea.us_per_call, eb.us_per_call
+        us_before, us_after = rank.us_per_call(ea), rank.us_per_call(eb)
         if abs(us_after - us_before) < min_us:
             continue
         deltas.append((us_after - us_before, us_before, us_after,
@@ -1213,8 +1393,8 @@ def build_compare(path_a, entries_a, path_b, entries_b, args,
     better = sorted((d for d in deltas if d[0] < 0), key=lambda d: d[0])[:top]
     for title, group in (("REGRESSED PER CALL", worse), ("IMPROVED PER CALL", better)):
         out.append("")
-        out.append("%s  (us/call; lines with >= %s calls in each dump)"
-                   % (title, fmt_int(min_calls)))
+        out.append("%s  (%s us/call; lines with >= %s calls in each dump)"
+                   % (title, rank.name, fmt_int(min_calls)))
         table = []
         for delta, before, after, c_before, c_after, key, owner in group:
             table.append(["%+.2f" % delta, "%.2f" % before, "%.2f" % after,
@@ -1333,14 +1513,69 @@ def resolve_dump(arg, logs_dir):
         fail(str(exc))
 
 
-def load(path, index, playset=None):
+def load(path, index, playset=None, raw=False, child_counts=None):
     try:
         entries, rows, unparsed = parse_csv(path)
     except (OSError, ValueError) as exc:
         fail("%s: %s" % (path.name, exc))
     attribute(entries, index)
-    remap_engine_lines(entries, playset.roots if playset else {})
+    roots = playset.roots if playset else {}
+    remap_engine_lines(entries, roots)
+    for e in entries:
+        e.raw_self = e.self_time
+    if not raw:
+        remove_profiler_overhead(path, entries, index, roots, child_counts)
     return entries, rows, unparsed
+
+
+PROFILER_COSTS = []
+
+
+def remove_profiler_overhead(path, entries, index, roots, child_counts=None):
+    """Subtract the profiler's own cost from each entry's self time.
+
+    Child calls come from the script text (overhead.estimate_child_calls), or
+    from child_counts: a file of exact counts from a hooked run, one line per
+    dump row in dump order, child calls in the last column.
+    """
+    dump_rows = list(iter_dump(path))
+    ents = [Entry(r.kind, r.path, r.line) for r in dump_rows]
+    attribute(ents, index)
+    remap_engine_lines(ents, roots)
+    children = defaultdict(float)
+    if child_counts:
+        with open(child_counts, encoding="utf-8") as f:
+            counts = [line.rstrip("\n").split(";") for line in f][1:]
+        if len(counts) != len(dump_rows):
+            fail("%s has %d rows, the dump %d" % (child_counts, len(counts), len(dump_rows)))
+        for r, e, c in zip(dump_rows, ents, counts):
+            if r.path:
+                children[(e.kind, e.path, e.line)] += float(c[-1])
+    else:
+        rows = []
+        for r, e in zip(dump_rows, ents):
+            if r.path and str(e.line).isdigit():
+                rows.append((e.kind, e.path, int(e.line), r.calls, e.owners[0]))
+        scripts = {}
+
+        def read_script(p, owner):
+            if (p, owner) not in scripts:
+                scripts[(p, owner)] = Script.read(script_file(p, owner, roots))
+            return scripts[(p, owner)]
+
+        for (kind, p, line), n in profiler_overhead.estimate_child_calls(rows, read_script).items():
+            children[(kind, p, str(line))] += n
+    for e in entries:
+        e.child_calls = children.get((e.kind, e.path, str(e.line)), 0.0)
+    call_cost, child_cost = profiler_overhead.calibrate(
+        [(e.raw_self, e.calls, e.child_calls) for e in entries])
+    PROFILER_COSTS[:] = [call_cost, child_cost]
+    for e in entries:
+        script = max(0.0, e.raw_self - call_cost * e.calls - child_cost * e.child_calls)
+        scale = script / e.raw_self if e.raw_self else 0.0
+        e.self_time = script
+        e.blocking_self *= scale
+        e.uncertain_self *= scale
 
 
 def main(argv=None):
@@ -1394,6 +1629,15 @@ def main(argv=None):
                         help="Skip mod attribution (faster, everything reads vanilla)")
     parser.add_argument("-o", "--output", metavar="PATH",
                         help="Write the report to PATH as well as stdout")
+    parser.add_argument("--raw", action="store_true",
+                        help="Keep the dump's self times; do not remove the profiler's own cost")
+    parser.add_argument("--child-counts", metavar="FILE",
+                        help="Exact child calls per dump row from a hooked run, instead of "
+                             "the estimate from the script text")
+    parser.add_argument("--all-threads", action="store_true",
+                        help="Rank and compare by the self time of all threads. "
+                             "By default the ranked sections use blocking time: "
+                             "rows that ran serially on the main thread")
     parser.add_argument("--json", action="store_true",
                         help="Emit JSON instead of the text report")
     args = parser.parse_args(argv)
@@ -1441,14 +1685,14 @@ def main(argv=None):
         path_b = resolve_dump(args.third, logs_dir)
         ps_a, index_a, pulse_a = owners_for(names[0])
         ps_b, index_b, pulse_b = owners_for(names[-1])
-        entries_a, _, _ = load(path_a, index_a, ps_a)
-        entries_b, _, _ = load(path_b, index_b, ps_b)
+        entries_a, _, _ = load(path_a, index_a, ps_a, args.raw)
+        entries_b, _, _ = load(path_b, index_b, ps_b, args.raw)
         report = build_compare(path_a, entries_a, path_b, entries_b, args,
                                (pulse_a, pulse_b), (ps_a, ps_b))
     else:
         path = resolve_dump(args.file, logs_dir)
         ps, index, pulse_line = owners_for(names[0])
-        entries, rows, unparsed = load(path, index, ps)
+        entries, rows, unparsed = load(path, index, ps, args.raw, args.child_counts)
         report = (build_json(path, entries, rows, args, ps) if args.json
                   else build_report(path, entries, rows, unparsed, args,
                                     pulse_line, ps))

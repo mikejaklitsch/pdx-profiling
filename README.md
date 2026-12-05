@@ -31,9 +31,59 @@ rows; nothing reads it, so rotation deletes it.
 
 ## Reading the report
 
+**Self time has the profiler's own cost removed.** Every recorded call runs
+the profiler's bookkeeping. Part of it lands in the row's own self time, and
+part lands in the parent's self time for each child call. The tool subtracts
+both: a cost per call, and a cost per child call. The dump has no child
+counts, so the tool rebuilds them from the script text. Both costs change with
+the machine and the cache state, so the tool calibrates them from each dump's
+fastest rows and prints them in the header. `--raw` keeps the dump's numbers.
+`--child-counts FILE` takes exact child counts from a hooked run instead of
+the estimate (see references/parallelization.md in the EU5 mod tree).
+
 **Self time is the real number.** It is the time spent on a line itself, not
 counting anything it called. Self time across every row adds up to the actual
 cost of script execution, so a percentage of it means something.
+
+**Blocking time is the part that holds up the game.** Script that runs
+serially on the main thread adds its time to the game's wall time directly.
+Script that worker threads share mostly does not. The header gives blocking
+and uncertain self time next to the total, in seconds and per month, and the
+owner table gives each owner's part of both.
+
+So every ranked section ranks by blocking self time by default: the top
+lines, the top files, the work and system breakdowns, the top lines by total
+time (by blocking total time there) and the per country-month cost. Each
+table shows blocking, uncertain and all-thread self time side by side, plus
+blocking ms/mo next to ms/mo where months are known. A big file that worker
+threads run (building `max_level` values, allow triggers) shows a large self
+time but a small blocking time, and ranks low. `--all-threads` ranks by
+all-thread self time instead. `--json` ranks its hotspots the same way and
+names the order in `ranked_by`.
+
+The dump has two inclusive columns: Total Time adds the time of every thread,
+and Bottleneck Time is the part that held up the game. The tool classes each
+dump row by Bottleneck / Total:
+
+- **blocking**: the share is 0.45 or more. Serial rows read about 1.0.
+- **parallel**: the share is 0.35 or less. Shared rows read 0.05 to 0.3.
+- **uncertain**: anything else. The dump rounds times to whole milliseconds,
+  so the tool reads each share as a range, and a row under a few ms can fall
+  on both sides. Most uncertain time comes from such rows; a few are rows
+  with a mixed share.
+
+Rows of effect kinds (`effect`, `event (immediate)`, `event (option)`,
+`event (after)`, `on_actions (effect)`) count as blocking when the share is
+unclear, because effects always run on one thread. A clear parallel share
+still wins: the AI evaluates some interaction and resolution effects on
+worker threads, and those rows read about 0.1. Triggers, script values and
+script math inside an effect's call chain read as serial and count as
+blocking; the same tokens in AI lists, auto_modifiers, building types and
+other engine-evaluated places read as parallel.
+
+Profiler times run high (cheap steps up to about 40x real cost), and
+Bottleneck Time runs high the same way. Use blocking ms to rank and compare
+dumps, not as wall time.
 
 **Total time double counts.** A caller's total includes all of its callees, so
 the same microsecond appears at every level of the tree. In the sample dump,
@@ -123,14 +173,18 @@ files to a mod, or `--no-owners` to skip attribution entirely.
 
 ## Comparing two dumps
 
-`compare` ranks what got worse and what got better in three views:
+The header gives self, blocking and uncertain time before and after, and per
+month with the change in ms. `compare` then ranks what got worse and what got
+better in three views:
 
-- **By file** and **by line**, in self ms per game month. These are the main
-  numbers. Dumps of different lengths compare correctly, and a line that ran
-  in one dump only still shows.
-- **Per call**, in us/call, for lines that ran at least `--min-calls` times
-  (default 100) in both dumps. A rare event has a noisy per-call cost, so the
-  floor keeps one-off calls out of this list.
+- **By file** and **by line**, in blocking self ms per game month. These are
+  the main numbers. Dumps of different lengths compare correctly, and a line
+  that ran in one dump only still shows.
+- **Per call**, in blocking us/call, for lines that ran at least
+  `--min-calls` times (default 100) in both dumps. A rare event has a noisy
+  per-call cost, so the floor keeps one-off calls out of this list.
+
+`--all-threads` diffs all-thread self time in these views instead.
 
 Give `--playset` twice when the dumps were taken under different playsets
 (`compare a.csv b.csv --playset SUL --playset Unified`); once applies to both.
@@ -156,6 +210,7 @@ still give the cleanest comparison.
 | `--no-owners` | Skip attribution |
 | `--no-source` | Skip reading mod script off disk, dropping the work and system breakdowns |
 | `--months-from FILE:LINE` | A line that runs once per game month; its Call Count gives the months in the run (default: vanilla `earthquake_location_pulse`) |
+| `--all-threads` | Rank and compare by all-thread self time, not blocking self time |
 | `--json` | Machine-readable output |
 | `-o, --output PATH` | Also write the report to a file |
 
