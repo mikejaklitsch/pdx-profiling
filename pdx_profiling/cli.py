@@ -42,6 +42,7 @@ import argparse
 import hashlib
 import json
 import os
+import pickle
 import re
 import shutil
 import sys
@@ -70,6 +71,7 @@ DEFAULT_MOD_DIR = Path(
     "/mnt/c/Users/Mjaklitsch/Documents/Paradox Interactive/Europa Universalis V/mod")
 CACHE_DIR = Path.home() / ".cache" / "pdx-profiling"
 CACHE_TTL_SECONDS = 3600
+SCRIPT_CACHE_PATH = CACHE_DIR / "scripts.pickle"
 
 DOMAINS = ("in_game", "main_menu", "loading_screen")
 VANILLA = "<vanilla>"
@@ -264,22 +266,47 @@ def owners_of(path, index):
 # every other folder's rows line up with the file as it is.
 
 
+_FOLDERS = {}
+
+
+def is_listed(file):
+    """True when file is in its folder's listing.
+
+    Every file access on the Windows drives is slow under WSL. So each folder
+    is listed once per run, and the file checks look in the listing.
+    """
+    folder = file.parent
+    if folder not in _FOLDERS:
+        try:
+            _FOLDERS[folder] = set(os.listdir(folder))
+        except OSError:
+            _FOLDERS[folder] = set()
+    return file.name in _FOLDERS[folder]
+
+
+_VANILLA_BASES = {}
+_SCRIPT_FILES = {}
+
+
 def script_file(path, owner, roots):
     """The copy of a dump path the game ran: the owning mod's, else vanilla's.
 
     Vanilla includes the DLC folders under game/dlc, which hold script too.
+    The DLC list and each answer are kept for the rest of the run.
     """
     if owner == VANILLA:
         root = game_root()
-        bases = [root] + sorted((root / "dlc").glob("*/"))
+        if root not in _VANILLA_BASES:
+            _VANILLA_BASES[root] = [root] + sorted((root / "dlc").glob("*/"))
+        bases = _VANILLA_BASES[root]
     else:
         bases = [roots[owner]] if owner in roots else []
-    for base in bases:
-        for domain in DOMAINS:
-            candidate = base / domain / path
-            if candidate.is_file():
-                return candidate
-    return None
+    key = (path, tuple(bases))
+    if key not in _SCRIPT_FILES:
+        _SCRIPT_FILES[key] = next(
+            (base / domain / path for base in bases for domain in DOMAINS
+             if is_listed(base / domain / path)), None)
+    return _SCRIPT_FILES[key]
 
 
 class Script:
@@ -296,14 +323,20 @@ class Script:
         self.definitions = definitions(text, self.tokens)
         self.code_lines = code_lines(self.tokens)
 
+    _read = {}
+
     @classmethod
     def read(cls, file):
+        """The file's Script, read once per run."""
         if file is None:
             return None
-        try:
-            return cls(file.read_text(encoding="utf-8-sig", errors="replace"))
-        except OSError:
-            return None
+        if file not in cls._read:
+            try:
+                cls._read[file] = cls(file.read_text(encoding="utf-8-sig",
+                                                     errors="replace"))
+            except OSError:
+                cls._read[file] = None
+        return cls._read[file]
 
     def engine_line_map(self):
         """{dump line: file line} for the code-line numbering (see
@@ -311,14 +344,80 @@ class Script:
         return engine_line_map(self.definitions, self.code_lines)
 
 
-def remap_engine_lines(entries, roots):
+class ScriptCache:
+    """What the line remap and the overhead estimate need from each script
+    file, kept on disk between runs.
+
+    Reading and parsing some 2000 script files off the Windows drives takes
+    most of a run. So the cache keeps each file's definitions, code lines and
+    non-comment tokens, keyed by path, size and modification time. A cached
+    Script has no text lines: the work breakdown reads its files with
+    Script.read.
+    """
+
+    def __init__(self, refresh=False):
+        self.files = {}
+        self.changed = False
+        self.loaded = {}
+        if not refresh:
+            try:
+                with open(SCRIPT_CACHE_PATH, "rb") as f:
+                    self.files = pickle.load(f)
+            except (OSError, ValueError, EOFError, pickle.UnpicklingError):
+                pass
+
+    def read(self, file):
+        if file is None:
+            return None
+        if file in self.loaded:
+            return self.loaded[file]
+        try:
+            st = file.stat()
+        except OSError:
+            return None
+        stamp = (st.st_size, st.st_mtime_ns)
+        cached = self.files.get(str(file))
+        if cached and cached[0] == stamp:
+            defs, lines, tokens = cached[1]
+            script = Script.__new__(Script)
+            script.lines = None
+            script.definitions = defs
+            script.code_lines = lines
+            script.tokens = [{"type": t, "val": v, "line": n} for t, v, n in tokens]
+        else:
+            script = Script.read(file)
+            if script is None:
+                return None
+            tokens = [(t["type"], sys.intern(t["val"]), t["line"])
+                      for t in script.tokens if t["type"] != "comment"]
+            self.files[str(file)] = (stamp, (script.definitions,
+                                             script.code_lines, tokens))
+            self.changed = True
+        self.loaded[file] = script
+        return script
+
+    def save(self):
+        if not self.changed:
+            return
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = SCRIPT_CACHE_PATH.with_suffix(".tmp")
+            with open(tmp, "wb") as f:
+                pickle.dump(self.files, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, SCRIPT_CACHE_PATH)
+            self.changed = False
+        except OSError:
+            pass
+
+
+def remap_engine_lines(entries, roots, scripts):
     """Move dump lines in code-line folders onto the real file lines."""
     maps = {}
     for e in entries:
         if not uses_code_lines(e.path):
             continue
         if e.path not in maps:
-            script = Script.read(script_file(e.path, e.owners[0], roots))
+            script = scripts.read(script_file(e.path, e.owners[0], roots))
             maps[e.path] = script.engine_line_map() if script else {}
         try:
             n = int(e.line)
@@ -744,7 +843,7 @@ def vanilla_overrides(entries):
     for e in entries:
         if e.owners == [VANILLA] or e.path in found[e.owners[0]]:
             continue
-        if any((root / domain / e.path).is_file() for domain in DOMAINS):
+        if any(is_listed(root / domain / e.path) for domain in DOMAINS):
             found[e.owners[0]].add(e.path)
     return {mod: sorted(paths) for mod, paths in found.items() if paths}
 
@@ -1513,25 +1612,27 @@ def resolve_dump(arg, logs_dir):
         fail(str(exc))
 
 
-def load(path, index, playset=None, raw=False, child_counts=None):
+def load(path, index, playset=None, raw=False, child_counts=None, refresh=False):
     try:
         entries, rows, unparsed = parse_csv(path)
     except (OSError, ValueError) as exc:
         fail("%s: %s" % (path.name, exc))
     attribute(entries, index)
     roots = playset.roots if playset else {}
-    remap_engine_lines(entries, roots)
+    scripts = ScriptCache(refresh)
+    remap_engine_lines(entries, roots, scripts)
     for e in entries:
         e.raw_self = e.self_time
     if not raw:
-        remove_profiler_overhead(path, entries, index, roots, child_counts)
+        remove_profiler_overhead(path, entries, index, roots, scripts, child_counts)
+    scripts.save()
     return entries, rows, unparsed
 
 
 PROFILER_COSTS = []
 
 
-def remove_profiler_overhead(path, entries, index, roots, child_counts=None):
+def remove_profiler_overhead(path, entries, index, roots, scripts, child_counts=None):
     """Subtract the profiler's own cost from each entry's self time.
 
     Child calls come from the script text (overhead.estimate_child_calls), or
@@ -1541,7 +1642,7 @@ def remove_profiler_overhead(path, entries, index, roots, child_counts=None):
     dump_rows = list(iter_dump(path))
     ents = [Entry(r.kind, r.path, r.line) for r in dump_rows]
     attribute(ents, index)
-    remap_engine_lines(ents, roots)
+    remap_engine_lines(ents, roots, scripts)
     children = defaultdict(float)
     if child_counts:
         with open(child_counts, encoding="utf-8") as f:
@@ -1556,12 +1657,8 @@ def remove_profiler_overhead(path, entries, index, roots, child_counts=None):
         for r, e in zip(dump_rows, ents):
             if r.path and str(e.line).isdigit():
                 rows.append((e.kind, e.path, int(e.line), r.calls, e.owners[0]))
-        scripts = {}
-
         def read_script(p, owner):
-            if (p, owner) not in scripts:
-                scripts[(p, owner)] = Script.read(script_file(p, owner, roots))
-            return scripts[(p, owner)]
+            return scripts.read(script_file(p, owner, roots))
 
         for (kind, p, line), n in profiler_overhead.estimate_child_calls(rows, read_script).items():
             children[(kind, p, str(line))] += n
@@ -1617,7 +1714,7 @@ def main(argv=None):
                              "compare: give it twice for the before and after "
                              "dumps; once applies to both")
     parser.add_argument("--refresh", action="store_true",
-                        help="Rebuild the mod ownership index instead of using cache")
+                        help="Rebuild the mod ownership index and the script cache instead of using them")
     parser.add_argument("--no-source", action="store_true",
                         help="skip reading mod script off disk, which drops "
                              "the work and system breakdowns")
@@ -1685,14 +1782,15 @@ def main(argv=None):
         path_b = resolve_dump(args.third, logs_dir)
         ps_a, index_a, pulse_a = owners_for(names[0])
         ps_b, index_b, pulse_b = owners_for(names[-1])
-        entries_a, _, _ = load(path_a, index_a, ps_a, args.raw)
+        entries_a, _, _ = load(path_a, index_a, ps_a, args.raw, refresh=args.refresh)
         entries_b, _, _ = load(path_b, index_b, ps_b, args.raw)
         report = build_compare(path_a, entries_a, path_b, entries_b, args,
                                (pulse_a, pulse_b), (ps_a, ps_b))
     else:
         path = resolve_dump(args.file, logs_dir)
         ps, index, pulse_line = owners_for(names[0])
-        entries, rows, unparsed = load(path, index, ps, args.raw, args.child_counts)
+        entries, rows, unparsed = load(path, index, ps, args.raw, args.child_counts,
+                                       args.refresh)
         report = (build_json(path, entries, rows, args, ps) if args.json
                   else build_report(path, entries, rows, unparsed, args,
                                     pulse_line, ps))

@@ -171,6 +171,12 @@ The walk takes a few seconds, so it is cached for an hour under
 playsets never reads another playset's index. Pass `--refresh` after adding
 files to a mod, or `--no-owners` to skip attribution entirely.
 
+Removing the profiler's cost needs the text of every profiled script file,
+mod and vanilla. Reading them off the Windows drives is slow, so the tool keeps
+what it needs from each file in `~/.cache/pdx-profiling/scripts.pickle`. A
+file is read again when its size or modification time changes. `--refresh`
+rebuilds this cache too.
+
 ## Comparing two dumps
 
 The header gives self, blocking and uncertain time before and after, and per
@@ -206,7 +212,7 @@ still give the cleanest comparison.
 | `--min-calls N` | `compare`: per-call lists skip lines with fewer than N calls in a dump (default 100) |
 | `--min-ms MS` | `compare`: ignore per-month changes below this many ms (default 0.01) |
 | `-p, --playset NAME` | Attribute to this playset's mods in its load order (default: the active playset). `compare`: twice for before, after |
-| `--refresh` | Rebuild the mod ownership index |
+| `--refresh` | Rebuild the mod ownership index and the script cache |
 | `--no-owners` | Skip attribution |
 | `--no-source` | Skip reading mod script off disk, dropping the work and system breakdowns |
 | `--months-from FILE:LINE` | A line that runs once per game month; its Call Count gives the months in the run (default: vanilla `earthquake_location_pulse`) |
