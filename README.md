@@ -18,6 +18,18 @@ pdx-profiling compare old.csv new.csv
 pdx-profiling compare profiling_roots.1 profiling_roots   # last run vs this one
 ```
 
+## Install
+
+```bash
+pipx install --editable .
+pipx inject pdx-profiling --editable ../pdx-utilities
+```
+
+It needs Python 3.10 or newer. `pdx_utilities` is the shared
+[pdx-utilities](https://github.com/mikejaklitsch/pdx-utilities) package. The
+inject line makes edits there reach this tool immediately; a non-editable
+install pulls it from GitHub instead. See Configuration for the logs folder.
+
 ## Dump history
 
 The game overwrites `profiling_roots.csv` every time you dump, so a run is
